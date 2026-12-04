@@ -406,8 +406,10 @@ class ReceptionCubit extends Cubit<ReceptionState> {
     if (isClosed) return;
 
     result.when(
-      success: (data) =>
-          emit(state.copyWith(sessionsCheckInStatus: ReceptionStatus.success)),
+      success: (data) {
+        emit(state.copyWith(sessionsCheckInStatus: ReceptionStatus.success));
+        dailyVisitorsToday(); // نحدّث العدّاد/الإيراد (من الكاش لو أوفلاين)
+      },
       failure: (error) => emit(
         state.copyWith(
           sessionsCheckInStatus: ReceptionStatus.failure,

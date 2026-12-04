@@ -1,0 +1,918 @@
+--- a/lib/features/home/ui/widgets/member_card.dart
++++ b/lib/features/home/ui/widgets/member_card.dart
+@@ -280,7 +280,6 @@
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final isMobile = context.isMobile;
+     final status = _statusOf(member);
+     final style = _styleOf(status, acts);
+ 
+@@ -296,40 +295,24 @@
+         child: Stack(
+           children: [
+             Padding(
+-              padding: EdgeInsets.all(isMobile ? 16 : 22),
++              padding: EdgeInsets.all(context.isMobile ? 16 : 20),
+               child: Column(
+                 mainAxisSize: MainAxisSize.min,
+-                crossAxisAlignment: CrossAxisAlignment.start,
++                crossAxisAlignment: CrossAxisAlignment.stretch,
+                 children: [
+                   _Header(member: member, style: style),
+-                  verticalSpace(16),
+-                  if (isMobile) ...[
+-                    Center(child: _Photo(style: style)),
+-                    verticalSpace(16),
+-                    _Info(member: member, status: status, style: style),
+-                  ] else
+-                    Row(
+-                      crossAxisAlignment: CrossAxisAlignment.start,
+-                      children: [
+-                        Expanded(
+-                          child: _Info(
+-                            member: member,
+-                            status: status,
+-                            style: style,
+-                          ),
+-                        ),
+-                        const SizedBox(width: 20),
+-                        _Photo(style: style),
+-                      ],
+-                    ),
+-                  verticalSpace(16),
++                  verticalSpace(14),
+                   _PassBanner(style: style),
++                  verticalSpace(14),
++                  _Panels(member: member, status: status, style: style),
++                  verticalSpace(12),
++                  _MetaLine(member: member),
+                   verticalSpace(16),
+                   _Actions(member: member, status: status, acts: acts),
+                 ],
+               ),
+             ),
+-            // Accent bar on the end edge (left in RTL)
++            // شريط ملوّن على الحافة بلون حالة العضو
+             PositionedDirectional(
+               top: 0,
+               bottom: 0,
+@@ -345,6 +328,7 @@
+ 
+ // ───────────────────────────── Header ─────────────────────────────
+ 
++/// الاسم والكود وشارة الحالة بس.
+ class _Header extends StatelessWidget {
+   final MemberShowCardModel member;
+   final _StatusStyle style;
+@@ -352,60 +336,81 @@
+ 
+   @override
+   Widget build(BuildContext context) {
+-    return Wrap(
+-      alignment: WrapAlignment.spaceBetween,
+-      crossAxisAlignment: WrapCrossAlignment.center,
+-      spacing: 12,
+-      runSpacing: 8,
++    return Row(
++      crossAxisAlignment: CrossAxisAlignment.center,
+       children: [
+-        Row(
+-          mainAxisSize: MainAxisSize.min,
+-          crossAxisAlignment: CrossAxisAlignment.center,
+-          children: [
+-            Text('بطاقة العضو المحققة', style: AppTextStyle.caption),
+-            horizontalSpace(10),
+-            Text(
+-              '#${member.code}',
+-              textDirection: TextDirection.ltr,
+-              style: AppTextStyle.titleLarge.copyWith(
+-                color: AppColors.primary,
+-                fontWeight: FontWeight.w800,
+-              ),
+-            ),
+-          ],
+-        ),
+         Container(
+-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
++          width: 46,
++          height: 46,
+           decoration: BoxDecoration(
+             color: style.bg,
+-            borderRadius: BorderRadius.circular(999),
+-            border: Border.all(color: style.border),
++            shape: BoxShape.circle,
++            border: Border.all(color: style.border, width: 1.5),
+           ),
+-          child: Row(
+-            mainAxisSize: MainAxisSize.min,
++          child: Icon(Icons.person_rounded, size: 24, color: style.color),
++        ),
++        horizontalSpace(12),
++        Expanded(
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.start,
+             children: [
+-              Icon(style.chipIcon, size: 16, color: style.color),
+-              horizontalSpace(6),
+               Text(
+-                style.chipText,
+-                style: AppTextStyle.labelMedium.copyWith(color: style.color),
++                member.name,
++                maxLines: 1,
++                overflow: TextOverflow.ellipsis,
++                style: AppTextStyle.headlineMedium.copyWith(
++                  fontWeight: FontWeight.w800,
++                ),
++              ),
++              verticalSpace(2),
++              Text(
++                '#${member.code}  •  ${member.phone}',
++                textDirection: TextDirection.ltr,
++                style: AppTextStyle.caption,
+               ),
+             ],
+           ),
+         ),
++        horizontalSpace(8),
++        Flexible(
++          child: Container(
++            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
++            decoration: BoxDecoration(
++              color: style.bg,
++              borderRadius: BorderRadius.circular(999),
++              border: Border.all(color: style.border),
++            ),
++            child: Row(
++              mainAxisSize: MainAxisSize.min,
++              children: [
++                Icon(style.chipIcon, size: 16, color: style.color),
++                horizontalSpace(6),
++                Flexible(
++                  child: Text(
++                    style.chipText,
++                    overflow: TextOverflow.ellipsis,
++                    style: AppTextStyle.labelMedium.copyWith(
++                      color: style.color,
++                    ),
++                  ),
++                ),
++              ],
++            ),
++          ),
++        ),
+       ],
+     );
+   }
+ }
+ 
+-// ───────────────────────────── Info ─────────────────────────────
++// ───────────────────────────── Panels ─────────────────────────────
+ 
+-class _Info extends StatelessWidget {
++/// اشتراك الجيم + الأنشطة: جنب بعض في الشاشة العريضة، وتحت بعض في الضيقة.
++class _Panels extends StatelessWidget {
+   final MemberShowCardModel member;
+   final _SubStatus status;
+   final _StatusStyle style;
+-
+-  const _Info({
++  const _Panels({
+     required this.member,
+     required this.status,
+     required this.style,
+@@ -413,90 +418,34 @@
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final lastAttendance = member.lastAttendanceTime == null
+-        ? 'لا يوجد'
+-        : DateFormat('yyyy-MM-dd  hh:mm a')
+-              .format(EgyptTime.from(member.lastAttendanceTime!));
+-
+-    final hasSessions =
+-        member.totalSessions != null &&
+-        member.remainingSessions != null &&
+-        member.totalSessions! > 0;
+-
+-    return Column(
+-      crossAxisAlignment: CrossAxisAlignment.start,
+-      children: [
+-        Text(
+-          member.name,
+-          style: AppTextStyle.displaySmall.copyWith(
+-            fontSize: 36 * context.scale,
+-          ),
+-        ),
+-        verticalSpace(2),
+-        Text(
+-          member.phone,
+-          textDirection: TextDirection.ltr,
+-          style: AppTextStyle.caption,
+-        ),
+-        verticalSpace(10),
+-        Wrap(
+-          spacing: 8,
+-          runSpacing: 4,
+-          crossAxisAlignment: WrapCrossAlignment.center,
+-          children: [
+-            const Icon(
+-              Icons.workspace_premium_rounded,
+-              size: 18,
+-              color: AppColors.primary,
+-            ),
+-            Text(
+-              member.packageName ?? 'بدون باقة',
+-              style: AppTextStyle.labelLarge.copyWith(
+-                color: AppColors.textPrimary,
+-              ),
+-            ),
+-          ],
+-        ),
+-        verticalSpace(14),
+-        _DatesBlock(member: member, status: status, style: style),
+-        if (hasSessions) ...[
+-          verticalSpace(10),
+-          _SessionsBlock(
+-            remaining: member.remainingSessions!,
+-            total: member.totalSessions!,
+-          ),
+-        ],
+-        // اشتراكات الأنشطة + خصم حصة منها (أونلاين وأوفلاين).
+-        verticalSpace(10),
+-        const MemberActivitiesSection(),
+-        verticalSpace(14),
+-        Wrap(
+-          spacing: 22,
+-          runSpacing: 12,
+-          children: [
+-            _Meta(
+-              icon: Icons.sports_gymnastics_rounded,
+-              label: 'المدرب الخاص:',
+-              value: member.trainerName ?? 'بدون مدرب',
+-            ),
+-            _Meta(
+-              icon: Icons.history_rounded,
+-              label: 'آخر دخول:',
+-              value: lastAttendance,
+-            ),
+-          ],
+-        ),
+-      ],
++    final gym = _GymPanel(member: member, status: status, style: style);
++    const acts = MemberActivitiesSection();
++    return LayoutBuilder(
++      builder: (context, c) {
++        if (c.maxWidth >= 640) {
++          return Row(
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Expanded(child: gym),
++              horizontalSpace(12),
++              const Expanded(child: acts),
++            ],
++          );
++        }
++        return Column(
++          crossAxisAlignment: CrossAxisAlignment.stretch,
++          children: [gym, verticalSpace(12), acts],
++        );
++      },
+     );
+   }
+ }
+ 
+-class _DatesBlock extends StatelessWidget {
++class _GymPanel extends StatelessWidget {
+   final MemberShowCardModel member;
+   final _SubStatus status;
+   final _StatusStyle style;
+-
+-  const _DatesBlock({
++  const _GymPanel({
+     required this.member,
+     required this.status,
+     required this.style,
+@@ -506,74 +455,138 @@
+   Widget build(BuildContext context) {
+     final end = member.subscriptionEndDate;
+     final endText = end == null ? '—' : DateFormat('yyyy-MM-dd').format(end);
+-
+     final days = member.remainingDays ?? 0;
+     final remainingText = switch (status) {
+       _SubStatus.none => '—',
+       _SubStatus.expired => 'منتهي',
+-      _ => 'متبقي $days يوماً',
++      _ => '$days يوم',
+     };
+     final remainingColor = status == _SubStatus.active
+         ? AppColors.textPrimary
+         : style.color;
++    final hasSessions =
++        member.totalSessions != null &&
++        member.remainingSessions != null &&
++        member.totalSessions! > 0;
+ 
+     return Container(
+-      width: double.infinity,
+       padding: const EdgeInsets.all(14),
+       decoration: BoxDecoration(
+         color: AppColors.surfaceDim,
+         borderRadius: BorderRadius.circular(12),
+         border: Border.all(color: AppColors.strokeDefault),
+       ),
+-      child: Wrap(
+-        alignment: WrapAlignment.spaceBetween,
+-        spacing: 24,
+-        runSpacing: 12,
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.stretch,
+         children: [
+-          Column(
+-            mainAxisSize: MainAxisSize.min,
+-            crossAxisAlignment: CrossAxisAlignment.start,
+-            children: [
+-              Text('تاريخ الانتهاء', style: AppTextStyle.caption),
+-              verticalSpace(2),
+-              Text(
+-                endText,
+-                textDirection: TextDirection.ltr,
+-                style: AppTextStyle.headlineMedium,
+-              ),
+-            ],
++          Text('اشتراك الجيم', style: AppTextStyle.caption),
++          verticalSpace(4),
++          Text(
++            member.packageName ?? 'بدون باقة',
++            style: AppTextStyle.titleMedium.copyWith(
++              color: AppColors.textPrimary,
++            ),
+           ),
+-          Column(
+-            mainAxisSize: MainAxisSize.min,
+-            crossAxisAlignment: CrossAxisAlignment.start,
+-            children: [
+-              Text('المدة المتبقية', style: AppTextStyle.caption),
+-              verticalSpace(6),
+-              Row(
+-                mainAxisSize: MainAxisSize.min,
+-                children: [
+-                  Icon(
+-                    Icons.hourglass_bottom_rounded,
+-                    size: 18,
++          if (status != _SubStatus.none) ...[
++            verticalSpace(12),
++            Row(
++              children: [
++                Expanded(child: _Stat(label: 'ينتهي في', value: endText)),
++                Expanded(
++                  child: _Stat(
++                    label: 'المتبقي',
++                    value: remainingText,
+                     color: remainingColor,
+                   ),
+-                  horizontalSpace(6),
+-                  Text(
+-                    remainingText,
+-                    style: AppTextStyle.titleLarge.copyWith(
+-                      color: remainingColor,
+-                    ),
++                ),
++              ],
++            ),
++          ],
++          if (hasSessions) ...[
++            verticalSpace(14),
++            Row(
++              children: [
++                Text('الحصص', style: AppTextStyle.caption),
++                const Spacer(),
++                Text(
++                  '${member.remainingSessions} / ${member.totalSessions}',
++                  textDirection: TextDirection.ltr,
++                  style: AppTextStyle.titleMedium.copyWith(
++                    color: (member.remainingSessions ?? 0) <= 0
++                        ? AppColors.statusExpired
++                        : AppColors.textPrimary,
+                   ),
+-                ],
+-              ),
+-            ],
+-          ),
++                ),
++              ],
++            ),
++            verticalSpace(6),
++            SessionsBar(
++              remaining: member.remainingSessions!,
++              total: member.totalSessions!,
++            ),
++          ],
+         ],
+       ),
+     );
+   }
+ }
+ 
++class _Stat extends StatelessWidget {
++  final String label;
++  final String value;
++  final Color? color;
++  const _Stat({required this.label, required this.value, this.color});
++
++  @override
++  Widget build(BuildContext context) {
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.start,
++      children: [
++        Text(label, style: AppTextStyle.caption),
++        verticalSpace(2),
++        Text(
++          value,
++          textDirection: TextDirection.ltr,
++          style: AppTextStyle.titleMedium.copyWith(
++            color: color ?? AppColors.textPrimary,
++          ),
++        ),
++      ],
++    );
++  }
++}
++
++/// المدرب وآخر دخول في سطر واحد صغير.
++class _MetaLine extends StatelessWidget {
++  final MemberShowCardModel member;
++  const _MetaLine({required this.member});
++
++  @override
++  Widget build(BuildContext context) {
++    final last = member.lastAttendanceTime == null
++        ? 'لا يوجد'
++        : DateFormat(
++            'yyyy-MM-dd  hh:mm a',
++          ).format(EgyptTime.from(member.lastAttendanceTime!));
++    return Wrap(
++      spacing: 22,
++      runSpacing: 8,
++      children: [
++        _Meta(
++          icon: Icons.sports_gymnastics_rounded,
++          label: 'المدرب:',
++          value: member.trainerName ?? 'بدون مدرب',
++        ),
++        _Meta(
++          icon: Icons.history_rounded,
++          label: 'آخر دخول:',
++          value: last,
++        ),
++      ],
++    );
++  }
++}
++
+ class _Meta extends StatelessWidget {
+   final IconData icon;
+   final String label;
+@@ -607,61 +620,9 @@
+   }
+ }
+ 
+-// ───────────────────────────── Photo ─────────────────────────────
+-
+-/// Placeholder. Replace the Icon with Image.network(...) later.
+-class _Photo extends StatelessWidget {
+-  final _StatusStyle style;
+-  const _Photo({required this.style});
+-
+-  @override
+-  Widget build(BuildContext context) {
+-    return Stack(
+-      clipBehavior: Clip.none,
+-      children: [
+-        Container(
+-          width: 170,
+-          height: 150,
+-          decoration: BoxDecoration(
+-            borderRadius: BorderRadius.circular(14),
+-            border: Border.all(color: AppColors.strokeStrong),
+-            gradient: const LinearGradient(
+-              colors: [AppColors.surfaceContainer, AppColors.surfaceDim],
+-              begin: Alignment.topCenter,
+-              end: Alignment.bottomCenter,
+-            ),
+-          ),
+-          child: const Icon(
+-            Icons.person_rounded,
+-            size: 72,
+-            color: AppColors.textTertiary,
+-          ),
+-        ),
+-        PositionedDirectional(
+-          bottom: -12,
+-          start: 10,
+-          child: Container(
+-            width: 28,
+-            height: 28,
+-            decoration: BoxDecoration(
+-              color: style.color,
+-              shape: BoxShape.circle,
+-              border: Border.all(color: AppColors.surface, width: 3),
+-            ),
+-            child: Icon(
+-              style.chipIcon,
+-              size: 16,
+-              color: AppColors.textOnPrimary,
+-            ),
+-          ),
+-        ),
+-      ],
+-    );
+-  }
+-}
+-
+ // ───────────────────────────── Pass banner ─────────────────────────────
+ 
++/// تنبيه واحد واضح: مسموح / غير مسموح + السبب.
+ class _PassBanner extends StatelessWidget {
+   final _StatusStyle style;
+   const _PassBanner({required this.style});
+@@ -669,7 +630,7 @@
+   @override
+   Widget build(BuildContext context) {
+     return Container(
+-      padding: const EdgeInsets.all(14),
++      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+       decoration: BoxDecoration(
+         color: style.bg,
+         borderRadius: BorderRadius.circular(12),
+@@ -677,15 +638,7 @@
+       ),
+       child: Row(
+         children: [
+-          Container(
+-            width: 42,
+-            height: 42,
+-            decoration: BoxDecoration(
+-              color: style.color.withValues(alpha: 0.2),
+-              shape: BoxShape.circle,
+-            ),
+-            child: Icon(style.passIcon, size: 22, color: style.color),
+-          ),
++          Icon(style.passIcon, size: 26, color: style.color),
+           horizontalSpace(12),
+           Expanded(
+             child: Column(
+@@ -695,6 +648,7 @@
+                   style.passTitle,
+                   style: AppTextStyle.labelLarge.copyWith(color: style.color),
+                 ),
++                verticalSpace(2),
+                 Text(
+                   style.passMessage,
+                   style: AppTextStyle.bodySmall.copyWith(
+@@ -704,16 +658,6 @@
+               ],
+             ),
+           ),
+-          horizontalSpace(12),
+-          Text(
+-            style.passTag,
+-            textDirection: TextDirection.ltr,
+-            style: AppTextStyle.titleMedium.copyWith(
+-              fontFamily: 'monospace',
+-              fontWeight: FontWeight.w800,
+-              color: style.color,
+-            ),
+-          ),
+         ],
+       ),
+     );
+@@ -722,6 +666,7 @@
+ 
+ // ───────────────────────────── Actions ─────────────────────────────
+ 
++/// زر الدخول الأساسي كبير، وتجديد الاشتراك أزرار ثانوية أصغر.
+ class _Actions extends StatelessWidget {
+   final MemberShowCardModel member;
+   final _SubStatus status;
+@@ -732,28 +677,28 @@
+     required this.acts,
+   });
+ 
+-  void _logedin(BuildContext context) {
+-    context.read<ReceptionCubit>().memberLogedin();
+-    // context.read<ReceptionCubit>().liveAttendance();
+-  }
+-
+   @override
+   Widget build(BuildContext context) {
+     final isLoggingIn =
+         context.watch<ReceptionCubit>().state.memberLogedinStatus ==
+         ReceptionStatus.loading;
++
+     // دخول الجيم مسموح بس لو اشتراك الجيم ساري وحصصه ما خلصتش.
+     final Widget checkIn = !_gymAllowed(status)
+         ? _NoSessionsNotice(text: _blockedText(status, acts))
+         : _ActionButton(
+             label: isLoggingIn ? 'جاري تسجيل الدخول...' : 'تسجيل دخول العضو',
+             icon: Icons.check_circle_outline_rounded,
+-            onTap: isLoggingIn ? null : () => _logedin(context),
++            onTap: isLoggingIn
++                ? null
++                : () => context.read<ReceptionCubit>().memberLogedin(),
+             primary: true,
+           );
++
+     final renew = _ActionButton(
+       label: 'تجديد الاشتراك',
+       icon: Icons.desktop_windows_outlined,
++      compact: true,
+       onTap: () {
+         context.pushNamed(
+           Routes.renewSubscriptionScreen,
+@@ -765,28 +710,25 @@
+       },
+     );
+     final pay = _ActionButton(
+-      label: 'تجديد بنفس الباقه',
++      label: 'تجديد بنفس الباقة',
+       icon: Icons.repeat,
++      compact: true,
+       onTap: () => context.read<ReceptionCubit>().renewSubscription(),
+     );
+ 
+-    if (context.isMobile) {
+-      return Column(
+-        children: [checkIn, verticalSpace(10), renew, verticalSpace(10), pay],
+-      );
+-    }
+-
+-    return IntrinsicHeight(
+-      child: Row(
+-        crossAxisAlignment: CrossAxisAlignment.stretch,
+-        children: [
+-          Expanded(flex: 5, child: checkIn),
+-          horizontalSpace(10),
+-          Expanded(flex: 4, child: renew),
+-          horizontalSpace(10),
+-          Expanded(flex: 4, child: pay),
+-        ],
+-      ),
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.stretch,
++      children: [
++        checkIn,
++        verticalSpace(10),
++        Row(
++          children: [
++            Expanded(child: renew),
++            horizontalSpace(10),
++            Expanded(child: pay),
++          ],
++        ),
++      ],
+     );
+   }
+ }
+@@ -847,6 +789,7 @@
+   final String label;
+   final IconData icon;
+   final bool primary;
++  final bool compact;
+   final void Function()? onTap;
+ 
+   const _ActionButton({
+@@ -854,6 +797,7 @@
+     required this.icon,
+     required this.onTap,
+     this.primary = false,
++    this.compact = false,
+   });
+ 
+   @override
+@@ -886,7 +830,10 @@
+         child: InkWell(
+           onTap: () => onTap?.call(),
+           child: Padding(
+-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 18),
++            padding: EdgeInsets.symmetric(
++              horizontal: 12,
++              vertical: compact ? 12 : 18,
++            ),
+             child: Row(
+               mainAxisAlignment: MainAxisAlignment.center,
+               children: [
+@@ -907,49 +854,3 @@
+   }
+ }
+ 
+-class _SessionsBlock extends StatelessWidget {
+-  final int remaining;
+-  final int total;
+-
+-  const _SessionsBlock({required this.remaining, required this.total});
+-
+-  @override
+-  Widget build(BuildContext context) {
+-    final low = remaining <= 2;
+-    final color = remaining == 0
+-        ? AppColors.statusExpired
+-        : low
+-        ? AppColors.statusExpiring
+-        : AppColors.primary;
+-
+-    return Container(
+-      width: double.infinity,
+-      padding: const EdgeInsets.all(14),
+-      decoration: BoxDecoration(
+-        color: AppColors.surfaceDim,
+-        borderRadius: BorderRadius.circular(12),
+-        border: Border.all(color: AppColors.strokeDefault),
+-      ),
+-      child: Column(
+-        crossAxisAlignment: CrossAxisAlignment.start,
+-        children: [
+-          Row(
+-            children: [
+-              Icon(Icons.fitness_center_rounded, size: 16, color: color),
+-              horizontalSpace(8),
+-              Text('حصص الجيم', style: AppTextStyle.caption),
+-              const Spacer(),
+-              Text(
+-                '$remaining / $total',
+-                textDirection: TextDirection.ltr,
+-                style: AppTextStyle.titleMedium.copyWith(color: color),
+-              ),
+-            ],
+-          ),
+-          verticalSpace(8),
+-          SessionsBar(remaining: remaining, total: total),
+-        ],
+-      ),
+-    );
+-  }
+-}
+--- a/lib/features/home/ui/widgets/member_activities_section.dart
++++ b/lib/features/home/ui/widgets/member_activities_section.dart
+@@ -64,7 +64,7 @@
+           child: Column(
+             crossAxisAlignment: CrossAxisAlignment.start,
+             children: [
+-              Text('الأنشطة (الحصص التدريبية)', style: AppTextStyle.caption),
++              Text('الأنشطة', style: AppTextStyle.caption),
+               verticalSpace(8),
+               if (state.loading)
+                 const SizedBox(
+@@ -147,7 +147,7 @@
+ 
+     final days = _expired ? 'منتهي' : 'متبقي ${item.remainingDays} يوم';
+     final sessions = item.totalSessions > 0
+-        ? '${item.remainingSessions} / ${item.totalSessions} حصة'
++        ? 'متبقي ${item.remainingSessions} من ${item.totalSessions} حصة'
+         : 'حصص مفتوحة';
+ 
+     return Container(
+@@ -199,6 +199,8 @@
+                   SessionsBar(
+                     remaining: item.remainingSessions,
+                     total: item.totalSessions,
++                    showLegend: false,
++                    height: 8,
+                   ),
+                 ],
+               ],
+--- a/lib/features/home/ui/widgets/sessions_bar.dart
++++ b/lib/features/home/ui/widgets/sessions_bar.dart
+@@ -8,7 +8,17 @@
+   final int remaining;
+   final int total;
+ 
+-  const SessionsBar({super.key, required this.remaining, required this.total});
++  /// [showLegend]: التسميتين (المتبقي/المستخدم) تحت الشريط. [height]: سمك الشريط.
++  final bool showLegend;
++  final double height;
++
++  const SessionsBar({
++    super.key,
++    required this.remaining,
++    required this.total,
++    this.showLegend = true,
++    this.height = 10,
++  });
+ 
+   static const Color remainingColor = AppColors.statusActive;
+   static const Color usedColor = AppColors.statusExpired;
+@@ -28,8 +38,9 @@
+         ClipRRect(
+           borderRadius: BorderRadius.circular(999),
+           child: SizedBox(
+-            height: 10,
++            height: height,
+             child: Row(
++              crossAxisAlignment: CrossAxisAlignment.stretch,
+               children: [
+                 if (left > 0) segment(remainingColor, left),
+                 if (used > 0) segment(usedColor, used),
+@@ -37,15 +48,17 @@
+             ),
+           ),
+         ),
+-        verticalSpace(6),
+-        Wrap(
+-          spacing: 16,
+-          runSpacing: 4,
+-          children: [
+-            _Legend(color: remainingColor, text: 'المتبقي: $left'),
+-            _Legend(color: usedColor, text: 'المستخدم: $used'),
+-          ],
+-        ),
++        if (showLegend) ...[
++          verticalSpace(6),
++          Wrap(
++            spacing: 16,
++            runSpacing: 4,
++            children: [
++              _Legend(color: remainingColor, text: 'المتبقي: $left'),
++              _Legend(color: usedColor, text: 'المستخدم: $used'),
++            ],
++          ),
++        ],
+       ],
+     );
+   }
+--- a/lib/features/register screen/data/repos/register_repo.dart
++++ b/lib/features/register screen/data/repos/register_repo.dart
+@@ -66,6 +66,7 @@
+ import 'package:gymsystem/core/networking/api_result.dart';
+ import 'package:gymsystem/core/networking/api_service.dart';
+ import 'package:gymsystem/core/offline/member_cache_refresh.dart';
++import 'package:gymsystem/core/offline/offline_activities.dart';
+ import 'package:gymsystem/core/offline/offline_helper.dart';
+ import 'package:gymsystem/core/offline/offline_renewal.dart';
+ import 'package:gymsystem/core/offline/offline_store.dart';
+@@ -250,6 +251,7 @@
+     if (model.memberId >= 0) {
+       try {
+         final response = await _apiService.activitiesSubscriptions(model);
++        unawaited(_refreshMemberActivities(model.memberId));
+         return ApiResult.success(response);
+       } catch (error, st) {
+         debugPrint('createActivitySubscription: $error\n$st');
+@@ -259,16 +261,38 @@
+     }
+ 
+     final activity = await _cachedActivity(model.activityId);
++
++    // نفس الاشتراك لسه في الطابور: ما نسجّلهوش مرتين.
++    if (await OfflineActivities.hasPendingSubscription(
++      model.memberId,
++      model.activityId,
++    )) {
++      return ApiResult.failure(
++        offlineError(
++          'اشتراك العضو في النشاط ده اتسجل بالفعل وفي انتظار الرفع. '
++          'مش هينفع تسجله تاني لحد ما النت يرجع ويتزامن.',
++        ),
++      );
++    }
++
+     await _store.enqueue(OpType.activitySubscription, {
+       'memberId': model.memberId,
+       'activityId': model.activityId,
+     });
++    // نحدّث اشتراكات العضو المحفوظة عشان النشاط يظهر في الاستقبال أوفلاين.
++    if (activity != null) {
++      await OfflineActivities.applySubscription(
++        memberId: model.memberId,
++        activity: activity,
++      );
++    }
++    final cachedMember = await _store.cachedMemberById(model.memberId);
+ 
+     final now = DateTime.now().toUtc();
+     return ApiResult.success(
+       MakeActivitySubResponseModel(
+         id: -1,
+-        memberName: '',
++        memberName: cachedMember?.name ?? '',
+         activityName: activity?.name ?? '',
+         activitySchedule: activity?.schedule ?? '',
+         paidAmount: activity?.price ?? 0,
+@@ -281,6 +305,17 @@
+     );
+   }
+ 
++  /// بعد اشتراك نشاط أونلاين: نحدّث نسخة الأنشطة والبطاقة المحفوظة.
++  Future<void> _refreshMemberActivities(int memberId) async {
++    try {
++      final member = await _store.cachedMemberById(memberId);
++      if (member == null) return;
++      final list = await _apiService.memberActivitiesAttendance(member.code);
++      await OfflineActivities.save(member.code, list);
++      await refreshMemberCache(_apiService, member.code);
++    } catch (_) {}
++  }
++
+   Future<ApiResult<MemberDetailsModel>> createNewMember(
+     CreateMemberModel createMemberModel,
+   ) async {

@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 import 'package:get_it/get_it.dart';
 import 'package:gymsystem/core/networking/api_service.dart';
 import 'package:gymsystem/core/networking/dio_factory.dart';
+import 'package:gymsystem/core/offline/sync_service.dart';
 import 'package:gymsystem/features/activities/data/repos/activities_repo.dart';
 import 'package:gymsystem/features/home/data/repos/attendance_table_repo.dart';
 import 'package:gymsystem/features/home/data/repos/reception_repo.dart';
@@ -16,6 +17,11 @@ Future<void> setupGetIt() async {
   // Dio & ApiService
   Dio dio = DioFactory.getDio();
   getIt.registerLazySingleton<ApiService>(() => ApiService(dio));
+
+  // رفع العمليات اللي اتسجلت أوفلاين لما النت يرجع
+  getIt.registerLazySingleton<SyncService>(
+    () => SyncService(getIt<ApiService>()),
+  );
 
   //login
   getIt.registerLazySingleton<LoginRepo>(() => LoginRepo(getIt<ApiService>()));

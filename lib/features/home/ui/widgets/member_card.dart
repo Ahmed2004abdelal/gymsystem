@@ -10,7 +10,10 @@ import 'package:gymsystem/core/theme/app_colors.dart';
 import 'package:gymsystem/core/theme/app_text_style.dart';
 import 'package:gymsystem/features/home/data/models/member_show_card_model.dart';
 import 'package:gymsystem/features/home/logic/reception_cubit.dart';
+import 'package:gymsystem/features/home/logic/member_activities_cubit.dart';
 import 'package:gymsystem/features/home/logic/reception_state.dart';
+import 'package:gymsystem/features/home/ui/widgets/member_activities_section.dart';
+import 'package:gymsystem/features/home/ui/widgets/sessions_bar.dart';
 import 'package:intl/intl.dart' show DateFormat;
 
 bool _sessionsExhausted(MemberShowCardModel m) =>
@@ -144,82 +147,141 @@ class _StatusStyle {
   });
 }
 
-_StatusStyle _styleOf(_SubStatus s) {
-  switch (s) {
-    case _SubStatus.active:
-      return const _StatusStyle(
-        color: AppColors.onStatusActive,
-        bg: AppColors.statusActiveBg,
-        border: AppColors.statusActiveBorder,
-        chipIcon: Icons.check_circle_outline_rounded,
-        passIcon: Icons.meeting_room_rounded,
-        chipText: 'اشتراك نشط وصالح',
-        passTitle: 'تصريح دخول فوري مسموح به',
-        passMessage: 'الاشتراك ساري ويمكن للعضو دخول الصالة',
-        passTag: 'PASS:\nVALID',
-      );
-    case _SubStatus.noSessions:
-      return _StatusStyle(
-        color: AppColors.statusExpired,
-        bg: AppColors.statusExpired.withValues(alpha: 0.12),
-        border: AppColors.statusExpired.withValues(alpha: 0.35),
-        chipIcon: Icons.block_rounded,
-        passIcon: Icons.no_meeting_room_rounded,
-        chipText: 'نفدت الحصص',
-        passTitle: 'الدخول غير مسموح',
-        passMessage: 'تم نفاد الحصص المتاحة، يجب تجديد الاشتراك',
-        passTag: 'PASS:\nDENIED',
-      );
-    case _SubStatus.expiring:
-      return const _StatusStyle(
-        color: AppColors.onStatusExpiring,
-        bg: AppColors.statusExpiringBg,
-        border: AppColors.statusExpiringBorder,
-        chipIcon: Icons.warning_amber_rounded,
-        passIcon: Icons.meeting_room_rounded,
-        chipText: 'الاشتراك على وشك الانتهاء',
-        passTitle: 'الدخول مسموح مع تنبيه بالتجديد',
-        passMessage: 'يرجى تنبيه العضو بقرب انتهاء الاشتراك',
-        passTag: 'PASS:\nEXPIRING',
-      );
-    case _SubStatus.expired:
-      return _StatusStyle(
-        color: AppColors.statusExpired,
-        bg: AppColors.statusExpired.withValues(alpha: 0.12),
-        border: AppColors.statusExpired.withValues(alpha: 0.35),
-        chipIcon: Icons.cancel_outlined,
-        passIcon: Icons.no_meeting_room_rounded,
-        chipText: 'الاشتراك منتهي',
-        passTitle: 'الدخول غير مسموح',
-        passMessage: 'يجب تجديد الاشتراك قبل دخول الصالة',
-        passTag: 'PASS:\nDENIED',
-      );
-    case _SubStatus.none:
-      return _StatusStyle(
-        color: AppColors.statusExpired,
-        bg: AppColors.statusExpired.withValues(alpha: 0.12),
-        border: AppColors.statusExpired.withValues(alpha: 0.35),
-        chipIcon: Icons.block_rounded,
-        passIcon: Icons.no_meeting_room_rounded,
-        chipText: 'لا يوجد اشتراك',
-        passTitle: 'الدخول غير مسموح',
-        passMessage: 'العضو مسجل لكن ليس لديه اشتراك فعّال',
-        passTag: 'PASS:\nDENIED',
-      );
+/// حالة اشتراكات الأنشطة للعضو (بتأثر على رسالة التنبيه).
+enum _ActsState { unknown, none, usable, unusable }
+
+_ActsState _actsStateOf(MemberActivitiesState s) {
+  if (s.loading || s.loadError != null) return _ActsState.unknown;
+  if (s.items.isEmpty) return _ActsState.none;
+  return s.items.any(activityUsable) ? _ActsState.usable : _ActsState.unusable;
+}
+
+bool _gymAllowed(_SubStatus s) =>
+    s == _SubStatus.active || s == _SubStatus.expiring;
+
+/// لكل حالة (اشتراك الجيم × اشتراك الأنشطة) تنبيه خاص بيها.
+_StatusStyle _styleOf(_SubStatus s, _ActsState a) {
+  const actsOnlyColor = AppColors.statusFrozen;
+
+  // ── الجيم ساري: الدخول مسموح، والتنبيه بيذكر حالة الأنشطة ──
+  if (_gymAllowed(s)) {
+    final expiring = s == _SubStatus.expiring;
+    final base = expiring
+        ? 'يرجى تنبيه العضو بقرب انتهاء اشتراك الجيم'
+        : 'الاشتراك ساري ويمكن للعضو دخول الصالة';
+    final extra = switch (a) {
+      _ActsState.usable => '، وله حصص متاحة في الأنشطة',
+      _ActsState.unusable => '، (اشتراكات الأنشطة منتهية أو حصصها خلصت)',
+      _ => '',
+    };
+    return _StatusStyle(
+      color: expiring ? AppColors.onStatusExpiring : AppColors.onStatusActive,
+      bg: expiring ? AppColors.statusExpiringBg : AppColors.statusActiveBg,
+      border: expiring
+          ? AppColors.statusExpiringBorder
+          : AppColors.statusActiveBorder,
+      chipIcon: expiring
+          ? Icons.warning_amber_rounded
+          : Icons.check_circle_outline_rounded,
+      passIcon: Icons.meeting_room_rounded,
+      chipText: expiring
+          ? 'الاشتراك على وشك الانتهاء'
+          : (a == _ActsState.usable
+                ? 'اشتراك جيم نشط + أنشطة'
+                : 'اشتراك نشط وصالح'),
+      passTitle: expiring
+          ? 'الدخول مسموح مع تنبيه بالتجديد'
+          : 'تصريح دخول فوري مسموح به',
+      passMessage: '$base$extra',
+      passTag: expiring ? 'PASS:\nEXPIRING' : 'PASS:\nVALID',
+    );
   }
+
+  // ── الجيم مش ساري: سبب المنع حسب الحالة ──
+  final String gymReason;
+  final String chip;
+  final IconData chipIcon;
+  switch (s) {
+    case _SubStatus.noSessions:
+      gymReason = 'حصص الجيم خلصت';
+      chip = 'نفدت الحصص';
+      chipIcon = Icons.block_rounded;
+    case _SubStatus.expired:
+      gymReason = 'اشتراك الجيم منتهي';
+      chip = 'الاشتراك منتهي';
+      chipIcon = Icons.cancel_outlined;
+    default:
+      gymReason = 'العضو ليس لديه اشتراك جيم';
+      chip = 'لا يوجد اشتراك';
+      chipIcon = Icons.block_rounded;
+  }
+
+  // مشترك في أنشطة (ساري) بدون جيم: ممنوع من الجيم ومسموح له بالأنشطة.
+  if (a == _ActsState.usable) {
+    return _StatusStyle(
+      color: actsOnlyColor,
+      bg: AppColors.statusFrozenBg,
+      border: AppColors.statusFrozenBorder,
+      chipIcon: Icons.sports_gymnastics_rounded,
+      passIcon: Icons.no_meeting_room_rounded,
+      chipText: s == _SubStatus.none ? 'أنشطة فقط (بدون جيم)' : '$chip • أنشطة سارية',
+      passTitle: 'دخول الجيم غير مسموح',
+      passMessage:
+          '$gymReason، والعضو مشترك في أنشطة فقط. يمكن خصم حصة من النشاط من قسم الأنشطة',
+      passTag: 'GYM:\nDENIED',
+    );
+  }
+
+  final actsNote = a == _ActsState.unusable
+      ? '، واشتراكات الأنشطة منتهية أو حصصها خلصت'
+      : '';
+  final String message = switch (s) {
+    _SubStatus.noSessions => 'تم نفاد الحصص المتاحة، يجب تجديد الاشتراك',
+    _SubStatus.expired => 'يجب تجديد الاشتراك قبل دخول الصالة',
+    _ => 'العضو مسجل لكن ليس لديه اشتراك فعّال',
+  };
+  return _StatusStyle(
+    color: AppColors.statusExpired,
+    bg: AppColors.statusExpired.withValues(alpha: 0.12),
+    border: AppColors.statusExpired.withValues(alpha: 0.35),
+    chipIcon: chipIcon,
+    passIcon: Icons.no_meeting_room_rounded,
+    chipText: chip,
+    passTitle: 'الدخول غير مسموح',
+    passMessage: actsNote.isEmpty ? message : '$gymReason$actsNote',
+    passTag: 'PASS:\nDENIED',
+  );
 }
 
 // ───────────────────────────── Card ─────────────────────────────
 
+/// بيوفّر أنشطة العضو لكل البطاقة، عشان التنبيهات تتحسب من اشتراك الجيم
+/// واشتراك الأنشطة مع بعض.
 class _MemberCardContent extends StatelessWidget {
   final MemberShowCardModel member;
   const _MemberCardContent({required this.member});
 
   @override
   Widget build(BuildContext context) {
-    final isMobile = context.isMobile;
+    return MemberActivitiesScope(
+      memberCode: member.code,
+      child: BlocBuilder<MemberActivitiesCubit, MemberActivitiesState>(
+        builder: (context, acts) =>
+            _MemberCardBody(member: member, acts: _actsStateOf(acts)),
+      ),
+    );
+  }
+}
+
+class _MemberCardBody extends StatelessWidget {
+  final MemberShowCardModel member;
+  final _ActsState acts;
+  const _MemberCardBody({required this.member, required this.acts});
+
+  @override
+  Widget build(BuildContext context) {
     final status = _statusOf(member);
-    final style = _styleOf(status);
+    final style = _styleOf(status, acts);
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(16),
@@ -233,40 +295,24 @@ class _MemberCardContent extends StatelessWidget {
         child: Stack(
           children: [
             Padding(
-              padding: EdgeInsets.all(isMobile ? 16 : 22),
+              padding: EdgeInsets.all(context.isMobile ? 16 : 20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _Header(member: member, style: style),
-                  verticalSpace(16),
-                  if (isMobile) ...[
-                    Center(child: _Photo(style: style)),
-                    verticalSpace(16),
-                    _Info(member: member, status: status, style: style),
-                  ] else
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          child: _Info(
-                            member: member,
-                            status: status,
-                            style: style,
-                          ),
-                        ),
-                        const SizedBox(width: 20),
-                        _Photo(style: style),
-                      ],
-                    ),
-                  verticalSpace(16),
+                  verticalSpace(14),
                   _PassBanner(style: style),
+                  verticalSpace(14),
+                  _Panels(member: member, status: status, style: style),
+                  verticalSpace(12),
+                  _MetaLine(member: member),
                   verticalSpace(16),
-                  _Actions(member: member),
+                  _Actions(member: member, status: status, acts: acts),
                 ],
               ),
             ),
-            // Accent bar on the end edge (left in RTL)
+            // شريط ملوّن على الحافة بلون حالة العضو
             PositionedDirectional(
               top: 0,
               bottom: 0,
@@ -282,6 +328,7 @@ class _MemberCardContent extends StatelessWidget {
 
 // ───────────────────────────── Header ─────────────────────────────
 
+/// الاسم والكود وشارة الحالة بس.
 class _Header extends StatelessWidget {
   final MemberShowCardModel member;
   final _StatusStyle style;
@@ -289,45 +336,66 @@ class _Header extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Wrap(
-      alignment: WrapAlignment.spaceBetween,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      spacing: 12,
-      runSpacing: 8,
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Text('بطاقة العضو المحققة', style: AppTextStyle.caption),
-            horizontalSpace(10),
-            Text(
-              '#${member.code}',
-              textDirection: TextDirection.ltr,
-              style: AppTextStyle.titleLarge.copyWith(
-                color: AppColors.primary,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ],
-        ),
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          width: 46,
+          height: 46,
           decoration: BoxDecoration(
             color: style.bg,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: style.border),
+            shape: BoxShape.circle,
+            border: Border.all(color: style.border, width: 1.5),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
+          child: Icon(Icons.person_rounded, size: 24, color: style.color),
+        ),
+        horizontalSpace(12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(style.chipIcon, size: 16, color: style.color),
-              horizontalSpace(6),
               Text(
-                style.chipText,
-                style: AppTextStyle.labelMedium.copyWith(color: style.color),
+                member.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppTextStyle.headlineMedium.copyWith(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              verticalSpace(2),
+              Text(
+                '#${member.code}  •  ${member.phone}',
+                textDirection: TextDirection.ltr,
+                style: AppTextStyle.caption,
               ),
             ],
+          ),
+        ),
+        horizontalSpace(8),
+        Flexible(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: style.bg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: style.border),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(style.chipIcon, size: 16, color: style.color),
+                horizontalSpace(6),
+                Flexible(
+                  child: Text(
+                    style.chipText,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTextStyle.labelMedium.copyWith(
+                      color: style.color,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ],
@@ -335,14 +403,14 @@ class _Header extends StatelessWidget {
   }
 }
 
-// ───────────────────────────── Info ─────────────────────────────
+// ───────────────────────────── Panels ─────────────────────────────
 
-class _Info extends StatelessWidget {
+/// اشتراك الجيم + الأنشطة: جنب بعض في الشاشة العريضة، وتحت بعض في الضيقة.
+class _Panels extends StatelessWidget {
   final MemberShowCardModel member;
   final _SubStatus status;
   final _StatusStyle style;
-
-  const _Info({
+  const _Panels({
     required this.member,
     required this.status,
     required this.style,
@@ -350,92 +418,34 @@ class _Info extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final lastAttendance = member.lastAttendanceTime == null
-        ? 'لا يوجد'
-        : DateFormat('yyyy-MM-dd  hh:mm a')
-              .format(EgyptTime.from(member.lastAttendanceTime!));
-
-    final hasSessions =
-        member.totalSessions != null &&
-        member.remainingSessions != null &&
-        member.totalSessions! > 0;
-    final activities = member.activityNames ?? const <String>[];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          member.name,
-          style: AppTextStyle.displaySmall.copyWith(
-            fontSize: 36 * context.scale,
-          ),
-        ),
-        verticalSpace(2),
-        Text(
-          member.phone,
-          textDirection: TextDirection.ltr,
-          style: AppTextStyle.caption,
-        ),
-        verticalSpace(10),
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            const Icon(
-              Icons.workspace_premium_rounded,
-              size: 18,
-              color: AppColors.primary,
-            ),
-            Text(
-              member.packageName ?? 'بدون باقة',
-              style: AppTextStyle.labelLarge.copyWith(
-                color: AppColors.textPrimary,
-              ),
-            ),
-          ],
-        ),
-        verticalSpace(14),
-        _DatesBlock(member: member, status: status, style: style),
-        if (hasSessions) ...[
-          verticalSpace(10),
-          _SessionsBlock(
-            remaining: member.remainingSessions!,
-            total: member.totalSessions!,
-          ),
-        ],
-        if (activities.isNotEmpty) ...[
-          verticalSpace(10),
-          _ActivitiesBlock(names: activities),
-        ],
-        verticalSpace(14),
-        Wrap(
-          spacing: 22,
-          runSpacing: 12,
-          children: [
-            _Meta(
-              icon: Icons.sports_gymnastics_rounded,
-              label: 'المدرب الخاص:',
-              value: member.trainerName ?? 'بدون مدرب',
-            ),
-            _Meta(
-              icon: Icons.history_rounded,
-              label: 'آخر دخول:',
-              value: lastAttendance,
-            ),
-          ],
-        ),
-      ],
+    final gym = _GymPanel(member: member, status: status, style: style);
+    const acts = MemberActivitiesSection();
+    return LayoutBuilder(
+      builder: (context, c) {
+        if (c.maxWidth >= 640) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Expanded(child: acts),
+              horizontalSpace(12),
+              Expanded(child: gym),
+            ],
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [acts, verticalSpace(12), gym],
+        );
+      },
     );
   }
 }
 
-class _DatesBlock extends StatelessWidget {
+class _GymPanel extends StatelessWidget {
   final MemberShowCardModel member;
   final _SubStatus status;
   final _StatusStyle style;
-
-  const _DatesBlock({
+  const _GymPanel({
     required this.member,
     required this.status,
     required this.style,
@@ -445,70 +455,134 @@ class _DatesBlock extends StatelessWidget {
   Widget build(BuildContext context) {
     final end = member.subscriptionEndDate;
     final endText = end == null ? '—' : DateFormat('yyyy-MM-dd').format(end);
-
     final days = member.remainingDays ?? 0;
     final remainingText = switch (status) {
       _SubStatus.none => '—',
       _SubStatus.expired => 'منتهي',
-      _ => 'متبقي $days يوماً',
+      _ => '$days يوم',
     };
     final remainingColor = status == _SubStatus.active
         ? AppColors.textPrimary
         : style.color;
+    final hasSessions =
+        member.totalSessions != null &&
+        member.remainingSessions != null &&
+        member.totalSessions! > 0;
 
     return Container(
-      width: double.infinity,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: AppColors.surfaceDim,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: AppColors.strokeDefault),
       ),
-      child: Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        spacing: 24,
-        runSpacing: 12,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('تاريخ الانتهاء', style: AppTextStyle.caption),
-              verticalSpace(2),
-              Text(
-                endText,
-                textDirection: TextDirection.ltr,
-                style: AppTextStyle.headlineMedium,
-              ),
-            ],
+          Text('اشتراك الجيم', style: AppTextStyle.caption),
+          verticalSpace(4),
+          Text(
+            member.packageName ?? 'بدون باقة',
+            style: AppTextStyle.titleMedium.copyWith(
+              color: AppColors.textPrimary,
+            ),
           ),
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('المدة المتبقية', style: AppTextStyle.caption),
-              verticalSpace(6),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.hourglass_bottom_rounded,
-                    size: 18,
+          if (status != _SubStatus.none) ...[
+            verticalSpace(12),
+            Row(
+              children: [
+                Expanded(child: _Stat(label: 'ينتهي في', value: endText)),
+                Expanded(
+                  child: _Stat(
+                    label: 'المتبقي',
+                    value: remainingText,
                     color: remainingColor,
                   ),
-                  horizontalSpace(6),
-                  Text(
-                    remainingText,
-                    style: AppTextStyle.titleLarge.copyWith(
-                      color: remainingColor,
-                    ),
+                ),
+              ],
+            ),
+          ],
+          if (hasSessions) ...[
+            verticalSpace(14),
+            Row(
+              children: [
+                Text('الحصص', style: AppTextStyle.caption),
+                const Spacer(),
+                Text(
+                  '${member.remainingSessions} / ${member.totalSessions}',
+                  textDirection: TextDirection.ltr,
+                  style: AppTextStyle.titleMedium.copyWith(
+                    color: (member.remainingSessions ?? 0) <= 0
+                        ? AppColors.statusExpired
+                        : AppColors.textPrimary,
                   ),
-                ],
-              ),
-            ],
-          ),
+                ),
+              ],
+            ),
+            verticalSpace(6),
+            SessionsBar(
+              remaining: member.remainingSessions!,
+              total: member.totalSessions!,
+            ),
+          ],
         ],
       ),
+    );
+  }
+}
+
+class _Stat extends StatelessWidget {
+  final String label;
+  final String value;
+  final Color? color;
+  const _Stat({required this.label, required this.value, this.color});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: AppTextStyle.caption),
+        verticalSpace(2),
+        Text(
+          value,
+          textDirection: TextDirection.ltr,
+          style: AppTextStyle.titleMedium.copyWith(
+            color: color ?? AppColors.textPrimary,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// المدرب وآخر دخول في سطر واحد صغير.
+class _MetaLine extends StatelessWidget {
+  final MemberShowCardModel member;
+  const _MetaLine({required this.member});
+
+  @override
+  Widget build(BuildContext context) {
+    final last = member.lastAttendanceTime == null
+        ? 'لا يوجد'
+        : DateFormat(
+            'yyyy-MM-dd  hh:mm a',
+          ).format(EgyptTime.from(member.lastAttendanceTime!));
+    return Wrap(
+      spacing: 22,
+      runSpacing: 8,
+      children: [
+        _Meta(
+          icon: Icons.sports_gymnastics_rounded,
+          label: 'المدرب:',
+          value: member.trainerName ?? 'بدون مدرب',
+        ),
+        _Meta(
+          icon: Icons.history_rounded,
+          label: 'آخر دخول:',
+          value: last,
+        ),
+      ],
     );
   }
 }
@@ -546,61 +620,9 @@ class _Meta extends StatelessWidget {
   }
 }
 
-// ───────────────────────────── Photo ─────────────────────────────
-
-/// Placeholder. Replace the Icon with Image.network(...) later.
-class _Photo extends StatelessWidget {
-  final _StatusStyle style;
-  const _Photo({required this.style});
-
-  @override
-  Widget build(BuildContext context) {
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        Container(
-          width: 170,
-          height: 150,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: AppColors.strokeStrong),
-            gradient: const LinearGradient(
-              colors: [AppColors.surfaceContainer, AppColors.surfaceDim],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-            ),
-          ),
-          child: const Icon(
-            Icons.person_rounded,
-            size: 72,
-            color: AppColors.textTertiary,
-          ),
-        ),
-        PositionedDirectional(
-          bottom: -12,
-          start: 10,
-          child: Container(
-            width: 28,
-            height: 28,
-            decoration: BoxDecoration(
-              color: style.color,
-              shape: BoxShape.circle,
-              border: Border.all(color: AppColors.surface, width: 3),
-            ),
-            child: Icon(
-              style.chipIcon,
-              size: 16,
-              color: AppColors.textOnPrimary,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 // ───────────────────────────── Pass banner ─────────────────────────────
 
+/// تنبيه واحد واضح: مسموح / غير مسموح + السبب.
 class _PassBanner extends StatelessWidget {
   final _StatusStyle style;
   const _PassBanner({required this.style});
@@ -608,7 +630,7 @@ class _PassBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
         color: style.bg,
         borderRadius: BorderRadius.circular(12),
@@ -616,15 +638,7 @@ class _PassBanner extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Container(
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              color: style.color.withValues(alpha: 0.2),
-              shape: BoxShape.circle,
-            ),
-            child: Icon(style.passIcon, size: 22, color: style.color),
-          ),
+          Icon(style.passIcon, size: 26, color: style.color),
           horizontalSpace(12),
           Expanded(
             child: Column(
@@ -634,6 +648,7 @@ class _PassBanner extends StatelessWidget {
                   style.passTitle,
                   style: AppTextStyle.labelLarge.copyWith(color: style.color),
                 ),
+                verticalSpace(2),
                 Text(
                   style.passMessage,
                   style: AppTextStyle.bodySmall.copyWith(
@@ -641,16 +656,6 @@ class _PassBanner extends StatelessWidget {
                   ),
                 ),
               ],
-            ),
-          ),
-          horizontalSpace(12),
-          Text(
-            style.passTag,
-            textDirection: TextDirection.ltr,
-            style: AppTextStyle.titleMedium.copyWith(
-              fontFamily: 'monospace',
-              fontWeight: FontWeight.w800,
-              color: style.color,
             ),
           ),
         ],
@@ -661,33 +666,39 @@ class _PassBanner extends StatelessWidget {
 
 // ───────────────────────────── Actions ─────────────────────────────
 
+/// زر الدخول الأساسي كبير، وتجديد الاشتراك أزرار ثانوية أصغر.
 class _Actions extends StatelessWidget {
   final MemberShowCardModel member;
-  const _Actions({required this.member});
-
-  void _logedin(BuildContext context) {
-    context.read<ReceptionCubit>().memberLogedin();
-    // context.read<ReceptionCubit>().liveAttendance();
-  }
+  final _SubStatus status;
+  final _ActsState acts;
+  const _Actions({
+    required this.member,
+    required this.status,
+    required this.acts,
+  });
 
   @override
   Widget build(BuildContext context) {
     final isLoggingIn =
         context.watch<ReceptionCubit>().state.memberLogedinStatus ==
         ReceptionStatus.loading;
-    final exhausted = _sessionsExhausted(member);
 
-    final Widget checkIn = exhausted
-        ? const _NoSessionsNotice()
+    // دخول الجيم مسموح بس لو اشتراك الجيم ساري وحصصه ما خلصتش.
+    final Widget checkIn = !_gymAllowed(status)
+        ? _NoSessionsNotice(text: _blockedText(status, acts))
         : _ActionButton(
             label: isLoggingIn ? 'جاري تسجيل الدخول...' : 'تسجيل دخول العضو',
             icon: Icons.check_circle_outline_rounded,
-            onTap: isLoggingIn ? null : () => _logedin(context),
+            onTap: isLoggingIn
+                ? null
+                : () => context.read<ReceptionCubit>().memberLogedin(),
             primary: true,
           );
+
     final renew = _ActionButton(
       label: 'تجديد الاشتراك',
       icon: Icons.desktop_windows_outlined,
+      compact: true,
       onTap: () {
         context.pushNamed(
           Routes.renewSubscriptionScreen,
@@ -699,34 +710,44 @@ class _Actions extends StatelessWidget {
       },
     );
     final pay = _ActionButton(
-      label: 'تجديد بنفس الباقه',
+      label: 'تجديد بنفس الباقة',
       icon: Icons.repeat,
+      compact: true,
       onTap: () => context.read<ReceptionCubit>().renewSubscription(),
     );
 
-    if (context.isMobile) {
-      return Column(
-        children: [checkIn, verticalSpace(10), renew, verticalSpace(10), pay],
-      );
-    }
-
-    return IntrinsicHeight(
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Expanded(flex: 5, child: checkIn),
-          horizontalSpace(10),
-          Expanded(flex: 4, child: renew),
-          horizontalSpace(10),
-          Expanded(flex: 4, child: pay),
-        ],
-      ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        checkIn,
+        verticalSpace(10),
+        Row(
+          children: [
+            Expanded(child: renew),
+            horizontalSpace(10),
+            Expanded(child: pay),
+          ],
+        ),
+      ],
     );
   }
 }
 
+String _blockedText(_SubStatus s, _ActsState a) {
+  final tail = a == _ActsState.usable ? ' (الأنشطة متاحة من قسم الأنشطة)' : '';
+  switch (s) {
+    case _SubStatus.noSessions:
+      return 'ممنوع تسجيل الدخول، تم نفاد الحصص المتاحة$tail';
+    case _SubStatus.expired:
+      return 'ممنوع تسجيل الدخول، اشتراك الجيم منتهي$tail';
+    default:
+      return 'ممنوع تسجيل الدخول، لا يوجد اشتراك جيم$tail';
+  }
+}
+
 class _NoSessionsNotice extends StatelessWidget {
-  const _NoSessionsNotice();
+  final String text;
+  const _NoSessionsNotice({required this.text});
 
   @override
   Widget build(BuildContext context) {
@@ -751,7 +772,7 @@ class _NoSessionsNotice extends StatelessWidget {
           horizontalSpace(8),
           Flexible(
             child: Text(
-              'ممنوع تسجيل الدخول، تم نفاد الحصص المتاحة',
+              text,
               textAlign: TextAlign.center,
               style: AppTextStyle.labelMedium.copyWith(
                 color: AppColors.statusExpired,
@@ -768,6 +789,7 @@ class _ActionButton extends StatelessWidget {
   final String label;
   final IconData icon;
   final bool primary;
+  final bool compact;
   final void Function()? onTap;
 
   const _ActionButton({
@@ -775,6 +797,7 @@ class _ActionButton extends StatelessWidget {
     required this.icon,
     required this.onTap,
     this.primary = false,
+    this.compact = false,
   });
 
   @override
@@ -807,7 +830,10 @@ class _ActionButton extends StatelessWidget {
         child: InkWell(
           onTap: () => onTap?.call(),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 18),
+            padding: EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: compact ? 12 : 18,
+            ),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -828,113 +854,3 @@ class _ActionButton extends StatelessWidget {
   }
 }
 
-class _SessionsBlock extends StatelessWidget {
-  final int remaining;
-  final int total;
-
-  const _SessionsBlock({required this.remaining, required this.total});
-
-  @override
-  Widget build(BuildContext context) {
-    final used = (total - remaining).clamp(0, total);
-    final ratio = (remaining / total).clamp(0.0, 1.0);
-    final low = remaining <= 2;
-    final color = remaining == 0
-        ? AppColors.statusExpired
-        : low
-        ? AppColors.statusExpiring
-        : AppColors.primary;
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: AppColors.surfaceDim,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppColors.strokeDefault),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.fitness_center_rounded, size: 16, color: color),
-              horizontalSpace(8),
-              Text('الحصص', style: AppTextStyle.caption),
-              const Spacer(),
-              Text(
-                '$remaining / $total',
-                textDirection: TextDirection.ltr,
-                style: AppTextStyle.titleMedium.copyWith(color: color),
-              ),
-            ],
-          ),
-          verticalSpace(8),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: LinearProgressIndicator(
-              value: ratio,
-              minHeight: 8,
-              color: AppColors.secondary,
-              backgroundColor: AppColors.strokeDefault,
-            ),
-          ),
-          verticalSpace(6),
-          Text(
-            'المستخدم: $used • المتبقي: $remaining',
-            style: AppTextStyle.caption,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ActivitiesBlock extends StatelessWidget {
-  final List<String> names;
-  const _ActivitiesBlock({required this.names});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: AppColors.surfaceDim,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppColors.strokeDefault),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('الأنشطة', style: AppTextStyle.caption),
-          verticalSpace(8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final name in names)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppColors.surfaceContainer,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: AppColors.strokeStrong),
-                  ),
-                  child: Text(
-                    name,
-                    style: AppTextStyle.labelMedium.copyWith(
-                      color: AppColors.textPrimary,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}

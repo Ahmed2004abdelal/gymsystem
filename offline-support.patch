@@ -1,0 +1,1884 @@
+diff --git a/lib/core/di/dependency_injection.dart b/lib/core/di/dependency_injection.dart
+index 6666f29..54a9115 100644
+--- a/lib/core/di/dependency_injection.dart
++++ b/lib/core/di/dependency_injection.dart
+@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
+ import 'package:get_it/get_it.dart';
+ import 'package:gymsystem/core/networking/api_service.dart';
+ import 'package:gymsystem/core/networking/dio_factory.dart';
++import 'package:gymsystem/core/offline/sync_service.dart';
+ import 'package:gymsystem/features/activities/data/repos/activities_repo.dart';
+ import 'package:gymsystem/features/home/data/repos/attendance_table_repo.dart';
+ import 'package:gymsystem/features/home/data/repos/reception_repo.dart';
+@@ -17,6 +18,11 @@ Future<void> setupGetIt() async {
+   Dio dio = DioFactory.getDio();
+   getIt.registerLazySingleton<ApiService>(() => ApiService(dio));
+ 
++  // رفع العمليات اللي اتسجلت أوفلاين لما النت يرجع
++  getIt.registerLazySingleton<SyncService>(
++    () => SyncService(getIt<ApiService>()),
++  );
++
+   //login
+   getIt.registerLazySingleton<LoginRepo>(() => LoginRepo(getIt<ApiService>()));
+ 
+diff --git a/lib/core/networking/dio_factory.dart b/lib/core/networking/dio_factory.dart
+index fffadf6..765f843 100644
+--- a/lib/core/networking/dio_factory.dart
++++ b/lib/core/networking/dio_factory.dart
+@@ -17,11 +17,14 @@ class DioFactory {
+ 
+   static Dio getDio() {
+     const timeOut = Duration(seconds: 30);
++    // مهلة الاتصال قصيرة: لو مفيش نت نعرف في 5 ثواني ونكمل أوفلاين
++    // بدل ما الريسيبشن يستنى 30 ثانية.
++    const connectTimeOut = Duration(seconds: 5);
+ 
+     if (dio == null) {
+       dio = Dio()
+         ..options.baseUrl = Env.apiUrl
+-        ..options.connectTimeout = timeOut
++        ..options.connectTimeout = connectTimeOut
+         ..options.receiveTimeout = timeOut;
+       addDioInterceptor();
+     }
+@@ -110,6 +113,14 @@ class _AuthInterceptor extends QueuedInterceptor {
+       );
+ 
+       return _retry(err, res.token!, handler);
++    } on DioException catch (e) {
++      // مفيش نت وقت التجديد: ما نطلعش المستخدم، نخليه يكمل أوفلاين.
++      if (e.type == DioExceptionType.connectionError ||
++          e.type == DioExceptionType.connectionTimeout) {
++        return handler.next(err);
++      }
++      await _logout();
++      return handler.next(err);
+     } catch (_) {
+       await _logout();
+       return handler.next(err);
+diff --git a/lib/core/offline/offline_helper.dart b/lib/core/offline/offline_helper.dart
+new file mode 100644
+index 0000000..df90ca6
+--- /dev/null
++++ b/lib/core/offline/offline_helper.dart
+@@ -0,0 +1,22 @@
++import 'package:gymsystem/core/networking/api_error_handler.dart';
++import 'package:gymsystem/core/networking/api_error_model.dart';
++
++/// true لو الفشل سببه إن الطلب ما وصلش للسيرفر أصلاً (مفيش نت / مفيش اتصال).
++/// بنستبعد receive/send timeout عمداً: ممكن السيرفر يكون استلم الطلب،
++/// فلو اتحط في الطابور ممكن يتسجل مرتين.
++bool isOfflineFailure(ErrorHandler handler) {
++  final status = handler.apiErrorModel.status;
++  return status == ResponseCode.noInternetConnection ||
++      status == ResponseCode.connectTimeout;
++}
++
++/// خطأ بنبنيه إحنا محلياً برسالة عربي (مش جاي من السيرفر).
++ErrorHandler offlineError(String message) {
++  final handler = ErrorHandler.handle(null);
++  handler.apiErrorModel = ApiErrorModel(
++    title: message,
++    message: message,
++    status: ResponseCode.badRequest,
++  );
++  return handler;
++}
+diff --git a/lib/core/offline/offline_renewal.dart b/lib/core/offline/offline_renewal.dart
+new file mode 100644
+index 0000000..7938318
+--- /dev/null
++++ b/lib/core/offline/offline_renewal.dart
+@@ -0,0 +1,71 @@
++import 'package:gymsystem/core/offline/offline_store.dart';
++import 'package:gymsystem/features/register%20screen/data/models/package_model.dart';
++import 'package:gymsystem/features/register%20screen/data/models/trainers_model.dart';
++
++/// بعد تجديد/اشتراك اتحفظ أوفلاين: بنحدّث بيانات العضو المحفوظة على الجهاز
++/// عشان تسجيل حصصه أوفلاين يشتغل على طول.
++///
++/// الافتراض (السيرفر هو اللي بيحسم الأرقام الحقيقية بعد الرفع):
++/// - بنحدّث بس لو الاشتراك الحالي منتهي أو مفيش اشتراك. لو لسه شغال منلمسوش.
++/// - البداية من دلوقتي، والنهاية بعد durationDays، والحصص ترجع maxSessions.
++///
++/// [package]: الباقة الجديدة (اشتراك جيم جديد).
++/// من غيرها (تجديد نفس الاشتراك): بندوّر على باقة العضو الحالية بالاسم.
++/// لو ملقيناش الباقة ما بنعملش حاجة (مش هنخمّن).
++/// بيرجّع true لو الكاش اتحدّث.
++Future<bool> applyRenewalToCache({
++  required int memberId,
++  PackageModel? package,
++  int? trainerId,
++}) async {
++  final store = OfflineStore.instance;
++  final member = await store.cachedMemberById(memberId);
++  if (member == null) return false;
++
++  final now = DateTime.now().toUtc();
++  final end = member.subscriptionEndDate;
++  if (end != null && end.isAfter(now)) return false; // لسه شغال
++
++  var pkg = package;
++  if (pkg == null && member.packageName != null) {
++    for (final gender in const [1, 2]) {
++      final list = await store.cachedLookup('packages_$gender') ?? const [];
++      for (final p in list) {
++        if (p['name'] == member.packageName) {
++          pkg = PackageModel.fromJson(p);
++          break;
++        }
++      }
++      if (pkg != null) break;
++    }
++  }
++  if (pkg == null) return false;
++
++  String? trainerName = member.trainerName;
++  if (trainerId != null) {
++    trainerName = null;
++    for (final gender in const [1, 2]) {
++      final list = await store.cachedLookup('trainers_$gender') ?? const [];
++      for (final t in list) {
++        if (t['id'] == trainerId) {
++          trainerName = TrainersModel.fromJson(t).name;
++          break;
++        }
++      }
++      if (trainerName != null) break;
++    }
++  }
++
++  await store.cacheMember(
++    withFreshStatus(
++      member.copyWith(
++        packageName: pkg.name,
++        subscriptionEndDate: now.add(Duration(days: pkg.durationDays)),
++        totalSessions: pkg.maxSessions,
++        remainingSessions: pkg.maxSessions,
++        trainerName: trainerName,
++      ),
++    ),
++  );
++  return true;
++}
+diff --git a/lib/core/offline/offline_store.dart b/lib/core/offline/offline_store.dart
+new file mode 100644
+index 0000000..832848d
+--- /dev/null
++++ b/lib/core/offline/offline_store.dart
+@@ -0,0 +1,391 @@
++import 'dart:convert';
++
++import 'package:flutter/foundation.dart';
++import 'package:gymsystem/core/offline/pending_op.dart';
++import 'package:gymsystem/features/home/data/models/member_show_card_model.dart';
++import 'package:path/path.dart' as p;
++import 'package:path_provider/path_provider.dart';
++import 'package:sqflite/sqflite.dart';
++
++/// تخزين محلي (SQLite) للـ:
++/// - الأعضاء (كاش كامل بيتسحب من السيرفر ويتحدّث لما النت يرجع)
++/// - الباقات والمدربين والأنشطة (lookups)
++/// - طابور العمليات اللي اتسجلت أوفلاين
++/// - ربط الـ id المؤقت للعضو الجديد بالـ id الحقيقي بعد الرفع
++class OfflineStore {
++  OfflineStore._();
++  static final OfflineStore instance = OfflineStore._();
++
++  Database? _db;
++  Future<Database>? _opening;
++
++  /// بيتغيروا كل ما الطابور/قايمة الفاشل/عدد الأعضاء المحفوظين يتغير (للـ UI).
++  final ValueNotifier<int> pendingCount = ValueNotifier<int>(0);
++  final ValueNotifier<int> failedCount = ValueNotifier<int>(0);
++  final ValueNotifier<int> membersCount = ValueNotifier<int>(0);
++
++  /// بيتنادى بعد كل إضافة للطابور (الـ SyncService بيربط نفسه هنا).
++  VoidCallback? onEnqueue;
++
++  static const _stateQueued = 'queued';
++  static const _stateFailed = 'failed';
++
++  Future<Database> get _database {
++    final db = _db;
++    if (db != null) return Future.value(db);
++    return _opening ??= _open().then((d) => _db = d);
++  }
++
++  Future<Database> _open() async {
++    final dir = await getApplicationSupportDirectory();
++    final path = p.join(dir.path, 'heavy_offline.db');
++    return openDatabase(
++      path,
++      version: 1,
++      onCreate: (db, version) async {
++        await db.execute('''
++          CREATE TABLE members (
++            code TEXT PRIMARY KEY,
++            id INTEGER NOT NULL,
++            data TEXT NOT NULL,
++            gen INTEGER NOT NULL DEFAULT 0
++          )''');
++        await db.execute('CREATE INDEX idx_members_id ON members(id)');
++        await db.execute('''
++          CREATE TABLE lookups (
++            name TEXT PRIMARY KEY,
++            data TEXT NOT NULL
++          )''');
++        await db.execute('''
++          CREATE TABLE ops (
++            seq INTEGER PRIMARY KEY AUTOINCREMENT,
++            id TEXT NOT NULL UNIQUE,
++            type TEXT NOT NULL,
++            payload TEXT NOT NULL,
++            created_at TEXT NOT NULL,
++            attempts INTEGER NOT NULL DEFAULT 0,
++            error TEXT,
++            state TEXT NOT NULL DEFAULT 'queued'
++          )''');
++        await db.execute('''
++          CREATE TABLE id_map (
++            temp_id INTEGER PRIMARY KEY,
++            real_id INTEGER NOT NULL
++          )''');
++        await db.execute('''
++          CREATE TABLE meta (
++            key TEXT PRIMARY KEY,
++            value TEXT
++          )''');
++      },
++    );
++  }
++
++  /// بيفتح قاعدة البيانات ويحمّل العدادات. بيتنادى مرة عند بداية التطبيق.
++  Future<void> init() async {
++    await _database;
++    await _refreshCounts();
++  }
++
++  Future<void> _refreshCounts() async {
++    final db = await _database;
++    pendingCount.value = Sqflite.firstIntValue(
++          await db.rawQuery(
++            'SELECT COUNT(*) FROM ops WHERE state = ?',
++            [_stateQueued],
++          ),
++        ) ??
++        0;
++    failedCount.value = Sqflite.firstIntValue(
++          await db.rawQuery(
++            'SELECT COUNT(*) FROM ops WHERE state = ?',
++            [_stateFailed],
++          ),
++        ) ??
++        0;
++    membersCount.value =
++        Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM members')) ??
++        0;
++  }
++
++  // ───────────────────────── Queue ─────────────────────────
++
++  PendingOp _opFromRow(Map<String, Object?> r) => PendingOp(
++    id: r['id'] as String,
++    type: r['type'] as String,
++    payload: Map<String, dynamic>.from(jsonDecode(r['payload'] as String) as Map),
++    createdAt: DateTime.parse(r['created_at'] as String),
++    attempts: (r['attempts'] as int?) ?? 0,
++    error: r['error'] as String?,
++  );
++
++  Future<List<PendingOp>> _opsByState(String state) async {
++    final db = await _database;
++    final rows = await db.query(
++      'ops',
++      where: 'state = ?',
++      whereArgs: [state],
++      orderBy: 'seq ASC',
++    );
++    return rows.map(_opFromRow).toList();
++  }
++
++  Future<List<PendingOp>> queue() => _opsByState(_stateQueued);
++
++  Future<List<PendingOp>> failed() => _opsByState(_stateFailed);
++
++  Future<PendingOp> enqueue(String type, Map<String, dynamic> payload) async {
++    final db = await _database;
++    final op = PendingOp.create(type, payload);
++    await db.insert('ops', {
++      'id': op.id,
++      'type': op.type,
++      'payload': jsonEncode(op.payload),
++      'created_at': op.createdAt.toIso8601String(),
++      'attempts': 0,
++      'state': _stateQueued,
++    });
++    await _refreshCounts();
++    onEnqueue?.call();
++    return op;
++  }
++
++  /// بيشيل العملية (بعد نجاحها).
++  Future<void> removeFromQueue(String id) async {
++    final db = await _database;
++    await db.delete('ops', where: 'id = ?', whereArgs: [id]);
++    await _refreshCounts();
++  }
++
++  /// بيحدّث عدد المحاولات لعملية لسه في الطابور.
++  Future<void> updateInQueue(PendingOp op) async {
++    final db = await _database;
++    await db.update(
++      'ops',
++      {'attempts': op.attempts},
++      where: 'id = ? AND state = ?',
++      whereArgs: [op.id, _stateQueued],
++    );
++  }
++
++  /// السيرفر رفضها (مثلاً كود مكرر): بتتنقل لقايمة "فاشل" للمراجعة اليدوية.
++  Future<void> moveToFailed(PendingOp op, String error) async {
++    final db = await _database;
++    await db.update(
++      'ops',
++      {'state': _stateFailed, 'error': error, 'attempts': op.attempts},
++      where: 'id = ?',
++      whereArgs: [op.id],
++    );
++    await _refreshCounts();
++  }
++
++  Future<void> dismissFailed(String id) async {
++    final db = await _database;
++    await db.delete(
++      'ops',
++      where: 'id = ? AND state = ?',
++      whereArgs: [id, _stateFailed],
++    );
++    await _refreshCounts();
++  }
++
++  /// يرجّع عملية فاشلة للطابور تاني.
++  Future<void> retryFailed(String id) async {
++    final db = await _database;
++    await db.update(
++      'ops',
++      {'state': _stateQueued, 'error': null, 'attempts': 0},
++      where: 'id = ? AND state = ?',
++      whereArgs: [id, _stateFailed],
++    );
++    await _refreshCounts();
++  }
++
++  /// الأعضاء (بالكود أو بالـ id) اللي عليهم عمليات لسه ما اترفعتش.
++  /// بنستخدمها عشان سحب السيرفر ما يمسحش تعديلاتهم المحلية.
++  Future<({Set<String> codes, Set<int> ids})> pendingMemberKeys() async {
++    final codes = <String>{};
++    final ids = <int>{};
++    for (final op in await queue()) {
++      final code = op.payload['memberCode'];
++      if (code is String) codes.add(_norm(code));
++      final member = op.payload['member'];
++      if (member is Map && member['code'] is String) {
++        codes.add(_norm(member['code'] as String));
++      }
++      final id = op.payload['memberId'];
++      if (id is int && id >= 0) ids.add(id);
++    }
++    return (codes: codes, ids: ids);
++  }
++
++  // ───────────────────────── Temp id → real id ─────────────────────────
++
++  /// عضو اتسجل أوفلاين بياخد id مؤقت سالب، وبعد الرفع بنربطه بالـ id الحقيقي.
++  Future<void> mapTempId(int tempId, int realId) async {
++    final db = await _database;
++    await db.insert('id_map', {
++      'temp_id': tempId,
++      'real_id': realId,
++    }, conflictAlgorithm: ConflictAlgorithm.replace);
++  }
++
++  Future<int?> resolveId(int id) async {
++    if (id >= 0) return id;
++    final db = await _database;
++    final rows = await db.query(
++      'id_map',
++      where: 'temp_id = ?',
++      whereArgs: [id],
++      limit: 1,
++    );
++    if (rows.isEmpty) return null;
++    return rows.first['real_id'] as int;
++  }
++
++  // ───────────────────────── Members cache ─────────────────────────
++
++  String _norm(String code) => code.trim().toLowerCase();
++
++  Future<int> _currentGen(DatabaseExecutor db) async {
++    final rows = await db.query(
++      'meta',
++      where: 'key = ?',
++      whereArgs: ['members_gen'],
++      limit: 1,
++    );
++    if (rows.isEmpty) return 0;
++    return int.tryParse(rows.first['value'] as String? ?? '') ?? 0;
++  }
++
++  Future<void> cacheMember(MemberShowCardModel member) =>
++      cacheMembers([member]);
++
++  /// بيحفظ/يحدّث الأعضاء في الكاش (دفعة واحدة).
++  /// [gen]: رقم دورة السحب الكاملة (بيستخدمه [purgeMembersBefore]).
++  /// [skipCodes]/[skipIds]: أعضاء ما نكتبش فوقهم (عليهم عمليات معلقة).
++  Future<void> cacheMembers(
++    List<MemberShowCardModel> members, {
++    int? gen,
++    Set<String>? skipCodes,
++    Set<int>? skipIds,
++  }) async {
++    if (members.isEmpty) return;
++    final db = await _database;
++    await db.transaction((txn) async {
++      final g = gen ?? await _currentGen(txn);
++      final batch = txn.batch();
++      for (final m in members) {
++        final code = _norm(m.code);
++        if (skipCodes != null && skipCodes.contains(code)) continue;
++        if (skipIds != null && skipIds.contains(m.id)) continue;
++        batch.insert('members', {
++          'code': code,
++          'id': m.id,
++          'data': jsonEncode(m.toJson()),
++          'gen': g,
++        }, conflictAlgorithm: ConflictAlgorithm.replace);
++      }
++      await batch.commit(noResult: true);
++    });
++    await _refreshCounts();
++  }
++
++  /// بيبدأ دورة سحب كاملة ويرجّع رقمها.
++  Future<int> beginMembersPull() async {
++    final db = await _database;
++    final next = (await _currentGen(db)) + 1;
++    await db.insert('meta', {
++      'key': 'members_gen',
++      'value': '$next',
++    }, conflictAlgorithm: ConflictAlgorithm.replace);
++    return next;
++  }
++
++  /// بيمسح الأعضاء اللي اتحذفوا من السيرفر (ما ظهروش في آخر سحب كامل).
++  /// الأعضاء اللي اتسجلوا أوفلاين (id سالب) بيفضلوا لحد ما يترفعوا.
++  Future<void> purgeMembersBefore(int gen) async {
++    final db = await _database;
++    await db.delete('members', where: 'gen < ? AND id >= 0', whereArgs: [gen]);
++    await _refreshCounts();
++  }
++
++  Future<MemberShowCardModel?> cachedMember(String code) async {
++    final db = await _database;
++    final rows = await db.query(
++      'members',
++      where: 'code = ?',
++      whereArgs: [_norm(code)],
++      limit: 1,
++    );
++    return rows.isEmpty ? null : _memberFromRow(rows.first);
++  }
++
++  /// بحث بالـ id (مفيد للتجديد والاشتراك لأنهم بيشتغلوا بـ memberId).
++  Future<MemberShowCardModel?> cachedMemberById(int id) async {
++    final db = await _database;
++    final rows = await db.query(
++      'members',
++      where: 'id = ?',
++      whereArgs: [id],
++      limit: 1,
++    );
++    return rows.isEmpty ? null : _memberFromRow(rows.first);
++  }
++
++  MemberShowCardModel? _memberFromRow(Map<String, Object?> row) {
++    try {
++      return withFreshStatus(
++        MemberShowCardModel.fromJson(
++          Map<String, dynamic>.from(jsonDecode(row['data'] as String) as Map),
++        ),
++      );
++    } catch (e) {
++      debugPrint('OfflineStore: bad cached member: $e');
++      return null;
++    }
++  }
++
++  // ───────────────────────── Lookups cache (packages/trainers/...) ─────────────────────────
++
++  Future<void> cacheLookup(String name, List<Map<String, dynamic>> items) async {
++    final db = await _database;
++    await db.insert('lookups', {
++      'name': name,
++      'data': jsonEncode(items),
++    }, conflictAlgorithm: ConflictAlgorithm.replace);
++  }
++
++  Future<List<Map<String, dynamic>>?> cachedLookup(String name) async {
++    final db = await _database;
++    final rows = await db.query(
++      'lookups',
++      where: 'name = ?',
++      whereArgs: [name],
++      limit: 1,
++    );
++    if (rows.isEmpty) return null;
++    try {
++      final raw = jsonDecode(rows.first['data'] as String);
++      if (raw is! List) return null;
++      return raw.map((e) => Map<String, dynamic>.from(e as Map)).toList();
++    } catch (_) {
++      return null;
++    }
++  }
++}
++
++/// الأيام المتبقية والحالة في الكاش بتبقى قديمة (اتحسبت وقت التخزين).
++/// هنا بنعيد حسابها من تاريخ الانتهاء على وقت دلوقتي، بنفس منطق الواجهة
++/// (<= 0 منتهي، <= 7 على وشك الانتهاء).
++MemberShowCardModel withFreshStatus(MemberShowCardModel m) {
++  final end = m.subscriptionEndDate;
++  if (end == null) return m;
++  final hours = end.difference(DateTime.now().toUtc()).inHours;
++  final days = hours <= 0 ? 0 : (hours / 24).ceil();
++  final status = days <= 0
++      ? 'Expired'
++      : (days <= 7 ? 'EndingSoon' : 'Active');
++  return m.copyWith(remainingDays: days, subscriptionStatus: status);
++}
+diff --git a/lib/core/offline/pending_op.dart b/lib/core/offline/pending_op.dart
+new file mode 100644
+index 0000000..cbce7c6
+--- /dev/null
++++ b/lib/core/offline/pending_op.dart
+@@ -0,0 +1,101 @@
++/// أنواع العمليات اللي بتتحفظ في الطابور وقت انقطاع النت.
++class OpType {
++  OpType._();
++
++  /// تسجيل حصة لعضو معاه اشتراك جيم.
++  static const memberCheckin = 'member_checkin';
++
++  /// تسجيل زيارة يومية (حصة فردية).
++  static const dailySession = 'daily_session';
++
++  /// تسجيل حصة نشاط.
++  static const activityCheckin = 'activity_checkin';
++
++  /// إنشاء عضو جديد.
++  static const createMember = 'create_member';
++
++  /// اشتراك جيم جديد (باقة + مدرب).
++  static const gymSubscription = 'gym_subscription';
++
++  /// اشتراك نشاط.
++  static const activitySubscription = 'activity_subscription';
++
++  /// تجديد اشتراك.
++  static const renewSubscription = 'renew_subscription';
++
++  static String label(String type) {
++    switch (type) {
++      case memberCheckin:
++        return 'تسجيل حصة';
++      case dailySession:
++        return 'زيارة يومية';
++      case activityCheckin:
++        return 'حصة نشاط';
++      case createMember:
++        return 'عضو جديد';
++      case gymSubscription:
++        return 'اشتراك جيم';
++      case activitySubscription:
++        return 'اشتراك نشاط';
++      case renewSubscription:
++        return 'تجديد اشتراك';
++      default:
++        return type;
++    }
++  }
++}
++
++/// عملية متخزنة محلياً لسه ما اتبعتتش للسيرفر.
++class PendingOp {
++  final String id;
++  final String type;
++  final Map<String, dynamic> payload;
++
++  /// الوقت الحقيقي اللي العملية حصلت فيه (UTC).
++  final DateTime createdAt;
++  int attempts;
++  String? error;
++
++  PendingOp({
++    required this.id,
++    required this.type,
++    required this.payload,
++    required this.createdAt,
++    this.attempts = 0,
++    this.error,
++  });
++
++  factory PendingOp.create(String type, Map<String, dynamic> payload) {
++    final now = DateTime.now().toUtc();
++    return PendingOp(
++      id: '${now.microsecondsSinceEpoch}',
++      type: type,
++      payload: payload,
++      createdAt: now,
++    );
++  }
++
++  /// وصف مختصر للعرض (اسم/كود العضو لو موجود).
++  String get summary {
++    final who = payload['memberName'] ?? payload['memberCode'] ?? payload['name'];
++    return who == null ? OpType.label(type) : '${OpType.label(type)} - $who';
++  }
++
++  Map<String, dynamic> toJson() => {
++    'id': id,
++    'type': type,
++    'payload': payload,
++    'createdAt': createdAt.toIso8601String(),
++    'attempts': attempts,
++    'error': error,
++  };
++
++  factory PendingOp.fromJson(Map<String, dynamic> json) => PendingOp(
++    id: json['id'] as String,
++    type: json['type'] as String,
++    payload: Map<String, dynamic>.from(json['payload'] as Map),
++    createdAt: DateTime.parse(json['createdAt'] as String),
++    attempts: (json['attempts'] as int?) ?? 0,
++    error: json['error'] as String?,
++  );
++}
+diff --git a/lib/core/offline/sync_banner.dart b/lib/core/offline/sync_banner.dart
+new file mode 100644
+index 0000000..4c55bb7
+--- /dev/null
++++ b/lib/core/offline/sync_banner.dart
+@@ -0,0 +1,198 @@
++import 'package:flutter/material.dart';
++import 'package:gymsystem/core/di/dependency_injection.dart';
++import 'package:gymsystem/core/offline/offline_store.dart';
++import 'package:gymsystem/core/offline/pending_op.dart';
++import 'package:gymsystem/core/offline/sync_service.dart';
++
++/// شريط صغير في ركن الشاشة:
++/// - "أوفلاين" لما مفيش نت.
++/// - عدد العمليات اللي مستنية ترفع.
++/// - عدد العمليات اللي السيرفر رفضها (بتتفتح للمراجعة: إعادة / حذف).
++class SyncBanner extends StatefulWidget {
++  const SyncBanner({super.key});
++
++  @override
++  State<SyncBanner> createState() => _SyncBannerState();
++}
++
++class _SyncBannerState extends State<SyncBanner> {
++  final _store = OfflineStore.instance;
++  bool _expanded = false;
++
++  @override
++  Widget build(BuildContext context) {
++    final sync = getIt<SyncService>();
++    return ValueListenableBuilder<bool>(
++      valueListenable: sync.isOffline,
++      builder: (context, offline, _) => ValueListenableBuilder<int>(
++        valueListenable: _store.pendingCount,
++        builder: (context, pending, _) => ValueListenableBuilder<int>(
++          valueListenable: _store.failedCount,
++          builder: (context, failed, _) => ValueListenableBuilder<int>(
++            valueListenable: _store.membersCount,
++            builder: (context, members, _) {
++              final noData = offline && members == 0;
++              if (!offline && pending == 0 && failed == 0) {
++                return const SizedBox.shrink();
++              }
++              return _buildCard(context, sync, offline, pending, failed, noData);
++            },
++          ),
++        ),
++      ),
++    );
++  }
++
++  Widget _buildCard(
++    BuildContext context,
++    SyncService sync,
++    bool offline,
++    int pending,
++    int failed,
++    bool noMembersData,
++  ) {
++    final scheme = Theme.of(context).colorScheme;
++    return Material(
++      color: Colors.transparent,
++      child: ConstrainedBox(
++        constraints: const BoxConstraints(maxWidth: 420),
++        child: Container(
++          padding: const EdgeInsets.all(12),
++          decoration: BoxDecoration(
++            color: scheme.surface,
++            borderRadius: BorderRadius.circular(12),
++            border: Border.all(
++              color: failed > 0
++                  ? scheme.error
++                  : (offline ? Colors.orange : scheme.primary),
++            ),
++            boxShadow: const [BoxShadow(blurRadius: 8, color: Colors.black38)],
++          ),
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Row(
++                mainAxisSize: MainAxisSize.min,
++                children: [
++                  Icon(
++                    offline ? Icons.cloud_off : Icons.cloud_sync,
++                    size: 18,
++                    color: offline ? Colors.orange : scheme.primary,
++                  ),
++                  const SizedBox(width: 8),
++                  Flexible(
++                    child: Text(
++                      [
++                        if (offline) 'وضع أوفلاين',
++                        if (pending > 0) '$pending عملية في انتظار الرفع',
++                        if (noMembersData)
++                          'بيانات المشتركين لسه ما اتحمّلتش على الجهاز (افتح التطبيق بنت مرة)',
++                      ].join(' • '),
++                      style: TextStyle(color: scheme.onSurface, fontSize: 13),
++                    ),
++                  ),
++                  if (pending > 0 && !offline) ...[
++                    const SizedBox(width: 8),
++                    TextButton(
++                      onPressed: sync.flush,
++                      child: const Text('ارفع الآن'),
++                    ),
++                  ],
++                ],
++              ),
++              if (failed > 0)
++                InkWell(
++                  onTap: () => setState(() => _expanded = !_expanded),
++                  child: Padding(
++                    padding: const EdgeInsets.only(top: 6),
++                    child: Row(
++                      mainAxisSize: MainAxisSize.min,
++                      children: [
++                        Icon(
++                          Icons.error_outline,
++                          size: 18,
++                          color: scheme.error,
++                        ),
++                        const SizedBox(width: 8),
++                        Text(
++                          '$failed عملية رفضها السيرفر (راجعها)',
++                          style: TextStyle(color: scheme.error, fontSize: 13),
++                        ),
++                        Icon(
++                          _expanded ? Icons.expand_less : Icons.expand_more,
++                          size: 18,
++                          color: scheme.error,
++                        ),
++                      ],
++                    ),
++                  ),
++                ),
++              if (failed > 0 && _expanded) _buildFailedList(context, failed),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++
++  Widget _buildFailedList(BuildContext context, int failedCount) {
++    final scheme = Theme.of(context).colorScheme;
++    return FutureBuilder<List<PendingOp>>(
++      key: ValueKey(failedCount),
++      future: _store.failed(),
++      builder: (context, snap) {
++        final ops = snap.data ?? const <PendingOp>[];
++        return ConstrainedBox(
++          constraints: const BoxConstraints(maxHeight: 260),
++          child: SingleChildScrollView(
++            child: Column(
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++                for (final op in ops)
++                  Padding(
++                    padding: const EdgeInsets.only(top: 8),
++                    child: Column(
++                      crossAxisAlignment: CrossAxisAlignment.start,
++                      children: [
++                        Text(
++                          op.summary,
++                          style: TextStyle(
++                            color: scheme.onSurface,
++                            fontWeight: FontWeight.bold,
++                            fontSize: 13,
++                          ),
++                        ),
++                        Text(
++                          op.error ?? '',
++                          style: TextStyle(
++                            color: scheme.onSurface.withValues(alpha: 0.7),
++                            fontSize: 12,
++                          ),
++                        ),
++                        Row(
++                          children: [
++                            TextButton(
++                              onPressed: () async {
++                                await _store.retryFailed(op.id);
++                                getIt<SyncService>().flushSoon();
++                              },
++                              child: const Text('إعادة المحاولة'),
++                            ),
++                            TextButton(
++                              onPressed: () => _store.dismissFailed(op.id),
++                              child: const Text('حذف'),
++                            ),
++                          ],
++                        ),
++                      ],
++                    ),
++                  ),
++              ],
++            ),
++          ),
++        );
++      },
++    );
++  }
++}
+diff --git a/lib/core/offline/sync_service.dart b/lib/core/offline/sync_service.dart
+new file mode 100644
+index 0000000..342f5c6
+--- /dev/null
++++ b/lib/core/offline/sync_service.dart
+@@ -0,0 +1,331 @@
++import 'dart:async';
++
++import 'package:dio/dio.dart';
++import 'package:flutter/foundation.dart';
++import 'package:gymsystem/core/helper/constants.dart';
++import 'package:gymsystem/core/helper/shared_pref_helper.dart';
++import 'package:gymsystem/core/networking/api_error_handler.dart';
++import 'package:gymsystem/core/networking/api_service.dart';
++import 'package:gymsystem/core/offline/offline_helper.dart';
++import 'package:gymsystem/core/offline/offline_store.dart';
++import 'package:gymsystem/core/offline/pending_op.dart';
++import 'package:gymsystem/core/utils/utc_datetime_converter.dart';
++import 'package:gymsystem/features/activities/data/models/activity_checkin_request_model.dart';
++import 'package:gymsystem/features/activities/data/models/make_activity_sub_request_model.dart';
++import 'package:gymsystem/features/home/data/models/member_logedin_request_model.dart';
++import 'package:gymsystem/features/home/data/models/member_renew_sub_model.dart';
++import 'package:gymsystem/features/home/data/models/member_show_card_model.dart';
++import 'package:gymsystem/features/register%20screen/data/models/create_member_model.dart';
++import 'package:gymsystem/features/register%20screen/data/models/gym_subscription_model.dart';
++
++enum _Outcome { done, retryLater, failed }
++
++class _Result {
++  final _Outcome outcome;
++  final String? message;
++  const _Result(this.outcome, [this.message]);
++}
++
++/// بيرفع العمليات المتخزنة للسيرفر بالترتيب لما النت يرجع،
++/// وبيحدّث كاش الأعضاء (عشان التسجيل أوفلاين يشتغل لأي عضو).
++class SyncService {
++  SyncService(this._api);
++
++  final ApiService _api;
++  final OfflineStore _store = OfflineStore.instance;
++
++  /// true وقت ما بنرفع.
++  final ValueNotifier<bool> isSyncing = ValueNotifier<bool>(false);
++
++  /// آخر محاولة كانت بسبب انقطاع النت.
++  final ValueNotifier<bool> isOffline = ValueNotifier<bool>(false);
++
++  static const _interval = Duration(seconds: 30);
++  static const _warmInterval = Duration(minutes: 10);
++  static const _maxServerErrorAttempts = 5;
++
++  Timer? _timer;
++  bool _running = false;
++  bool _rerun = false;
++  DateTime? _lastWarm;
++
++  Future<void> start() async {
++    await _store.init();
++    _store.onEnqueue = flushSoon;
++    _timer?.cancel();
++    _timer = Timer.periodic(_interval, (_) => flush());
++    unawaited(flush());
++  }
++
++  void dispose() => _timer?.cancel();
++
++  /// بعد ما نضيف عملية للطابور نحاول نرفعها على طول (لو النت رجع هتعدي).
++  void flushSoon() => unawaited(flush());
++
++  /// مفيش تسجيل دخول = مفيش توكن = ما نرفعش (عشان ما نطلّعش المستخدم بالغلط).
++  Future<bool> _hasSession() async {
++    final token = await SharedPrefHelper.getSecuredString(
++      SharedPrefKeys.userToken,
++    );
++    return token.isNotEmpty;
++  }
++
++  Future<void> flush() async {
++    if (_running) {
++      // فيه رفع شغال: نعيد بعد ما يخلص عشان العمليات الجديدة ماتستناش 30 ثانية.
++      _rerun = true;
++      return;
++    }
++    _running = true;
++    isSyncing.value = true;
++    try {
++      if (!await _hasSession()) return;
++      final ops = await _store.queue();
++      for (final op in ops) {
++        final r = await _execute(op);
++        switch (r.outcome) {
++          case _Outcome.done:
++            isOffline.value = false;
++            await _store.removeFromQueue(op.id);
++            _lastWarm = null; // السيرفر اتغير: نسحب نسخة جديدة بعد الرفع
++            break;
++          case _Outcome.failed:
++            isOffline.value = false;
++            await _store.moveToFailed(op, r.message ?? 'فشل غير معروف');
++            break;
++          case _Outcome.retryLater:
++            // بنوقف هنا عشان نحافظ على الترتيب (العضو قبل اشتراكه).
++            await _store.updateInQueue(op);
++            return;
++        }
++      }
++      // بعد ما رفعنا اللي قدرنا نرفعه: نسحب آخر بيانات من السيرفر
++      // (أول ما التطبيق يفتح، وكل ما النت يرجع).
++      await _pullReferenceData();
++    } catch (e, st) {
++      debugPrint('SyncService.flush: $e\n$st');
++    } finally {
++      _running = false;
++      isSyncing.value = false;
++      if (_rerun) {
++        _rerun = false;
++        unawaited(flush());
++      }
++    }
++  }
++
++  // ───────────────────────── Execute one op ─────────────────────────
++
++  Future<_Result> _execute(PendingOp op) async {
++    try {
++      switch (op.type) {
++        case OpType.memberCheckin:
++          await _api.memberLogedin(
++            MemberLogedinRequestModel(
++              memberCode: op.payload['memberCode'] as String,
++            ),
++          );
++          break;
++
++        case OpType.dailySession:
++          await _api.sessionsCheckIn();
++          break;
++
++        case OpType.activityCheckin:
++          await _api.activitiesCheckin(
++            ActivityCheckinRequestModel(
++              memberCode: op.payload['memberCode'] as String,
++              activityId: op.payload['activityId'] as int,
++            ),
++          );
++          break;
++
++        case OpType.createMember:
++          final created = await _api.createNewMember(
++            CreateMemberModel.fromJson(
++              Map<String, dynamic>.from(op.payload['member'] as Map),
++            ),
++          );
++          final tempId = op.payload['tempId'];
++          if (tempId is int) await _store.mapTempId(tempId, created.id);
++          break;
++
++        case OpType.gymSubscription:
++          final memberId = await _store.resolveId(
++            op.payload['memberId'] as int,
++          );
++          if (memberId == null) return _memberMissing();
++          await _api.createNewSubscription(
++            GymSubscriptionModel(
++              memberId: memberId,
++              packageId: op.payload['packageId'] as int,
++              trainerId: op.payload['trainerId'] as int?,
++            ),
++          );
++          break;
++
++        case OpType.activitySubscription:
++          final memberId = await _store.resolveId(
++            op.payload['memberId'] as int,
++          );
++          if (memberId == null) return _memberMissing();
++          await _api.activitiesSubscriptions(
++            MakeActivitySubRequestModel(
++              memberId: memberId,
++              activityId: op.payload['activityId'] as int,
++            ),
++          );
++          break;
++
++        case OpType.renewSubscription:
++          final memberId = await _store.resolveId(
++            op.payload['memberId'] as int,
++          );
++          if (memberId == null) return _memberMissing();
++          await _api.renewSubscription(MemberRenewSubModel(memberId: memberId));
++          break;
++
++        default:
++          return _Result(_Outcome.failed, 'نوع عملية غير معروف: ${op.type}');
++      }
++      return const _Result(_Outcome.done);
++    } on DioException catch (e) {
++      return _fromDioError(op, e);
++    } catch (e) {
++      return _Result(_Outcome.failed, 'خطأ غير متوقع: $e');
++    }
++  }
++
++  _Result _memberMissing() => const _Result(
++    _Outcome.failed,
++    'العضو الجديد لم يتم تسجيله على السيرفر، فتعذّر تنفيذ العملية.',
++  );
++
++  Future<_Result> _fromDioError(PendingOp op, DioException e) async {
++    final handler = ErrorHandler.handle(e);
++
++    // لسه مفيش نت: نسيب العملية ونحاول بعدين.
++    if (isOfflineFailure(handler)) {
++      isOffline.value = true;
++      return const _Result(_Outcome.retryLater);
++    }
++
++    // مهلة الإرسال/الاستلام: ممكن السيرفر نفّذها فعلاً، فمنكررهاش تلقائياً
++    // عشان ما نسجلش حصة أو اشتراك مرتين. بتروح لقايمة المراجعة.
++    final status = handler.apiErrorModel.status;
++    if (status == ResponseCode.sendTimeout ||
++        status == ResponseCode.receiveTimeout) {
++      return const _Result(
++        _Outcome.failed,
++        'انتهت المهلة، ممكن تكون اتسجلت على السيرفر. راجعها قبل ما تعيدها.',
++      );
++    }
++
++    // خطأ سيرفر مؤقت: نحاول كام مرة وبعدين نحوّلها للمراجعة.
++    final code = e.response?.statusCode ?? 0;
++    if (code >= 500) {
++      op.attempts++;
++      if (op.attempts >= _maxServerErrorAttempts) {
++        return _Result(
++          _Outcome.failed,
++          'السيرفر رجّع خطأ $code بعد ${op.attempts} محاولات.',
++        );
++      }
++      return const _Result(_Outcome.retryLater);
++    }
++
++    // السيرفر رفضها (400/404/409/422...): محتاجة مراجعة يدوية.
++    return _Result(_Outcome.failed, handler.apiErrorModel.getAllErrorMessages());
++  }
++
++  /// الباقات والمدربين والأنشطة وسعر الحصة الفردية: بنخزنها عشان تسجيل
++  /// عضو/اشتراك أوفلاين يلاقي حاجة يختار منها. (نفس الـ keys بتاعة الـ repos.)
++  Future<void> _warmLookups() async {
++    for (final gender in const [1, 2]) {
++      final packages = await _api.getAvailablePackages(gender);
++      await _store.cacheLookup(
++        'packages_$gender',
++        packages.map((e) => e.toJson()).toList(),
++      );
++      final trainers = await _api.getAvailableTrainers(gender);
++      await _store.cacheLookup(
++        'trainers_$gender',
++        trainers.map((e) => e.toJson()).toList(),
++      );
++    }
++    final activities = await _api.getAvailableActivities();
++    await _store.cacheLookup(
++      'activities',
++      activities.map((e) => e.toJson()).toList(),
++    );
++    final daily = await _api.dailyVisitorsToday();
++    await _store.cacheLookup('dailyVisitors', [daily.toJson()]);
++  }
++
++  // ───────────────────────── Members cache warm-up ─────────────────────────
++
++  /// بنسحب قايمة الأعضاء كلها (مع المدربين والباقات والأنشطة) ونخزنها في
++  /// SQLite، عشان أي عضو يتسجّل له حصة أوفلاين حتى لو ما اتعملوش له scan قبل كده.
++  /// بتتنفذ أول ما التطبيق يفتح وبعدين كل 10 دقايق، ولو فشلت (مفيش نت)
++  /// بتتعاد كل 30 ثانية لحد ما تنجح.
++  /// الأعضاء اللي عليهم عمليات معلقة ما بنكتبش فوقهم، عشان ما نضيّعش تعديلاتهم.
++  Future<void> _pullReferenceData() async {
++    final now = DateTime.now();
++    if (_lastWarm != null &&
++        now.difference(_lastWarm!) < _warmInterval &&
++        _store.membersCount.value > 0) {
++      return;
++    }
++    try {
++      await _warmLookups();
++      final protected = await _store.pendingMemberKeys();
++      final gen = await _store.beginMembersPull();
++      const pageSize = 100;
++      const maxPages = 200;
++      var page = 1;
++      var totalPages = 1;
++      const conv = UtcDateTimeConverter();
++      while (page <= totalPages && page <= maxPages) {
++        final res = await _api.getClientsTable(page, pageSize, null);
++        totalPages = res.totalPages;
++        final cards = res.items.map((m) {
++          DateTime? end;
++          try {
++            end = conv.fromJson(m.subscriptionEndDate);
++          } catch (_) {}
++          return MemberShowCardModel(
++            id: m.id,
++            code: m.code,
++            name: m.name,
++            phone: m.phone,
++            gender: m.gender,
++            packageName: m.packageName,
++            subscriptionEndDate: end,
++            subscriptionStatus: m.subscriptionStatus,
++            remainingDays: m.remainingDays,
++            totalSessions: m.totalSessions,
++            remainingSessions: m.remainingSessions,
++            trainerName: m.trainerName,
++          );
++        }).toList();
++        await _store.cacheMembers(
++          cards,
++          gen: gen,
++          skipCodes: protected.codes,
++          skipIds: protected.ids,
++        );
++        page++;
++      }
++      // سحب كامل ومفيش عمليات معلقة: نمسح الأعضاء اللي اتحذفوا من السيرفر.
++      if (totalPages <= maxPages && (await _store.queue()).isEmpty) {
++        await _store.purgeMembersBefore(gen);
++      }
++      _lastWarm = now;
++      isOffline.value = false;
++    } on DioException catch (e) {
++      if (isOfflineFailure(ErrorHandler.handle(e))) isOffline.value = true;
++    } catch (e) {
++      debugPrint('SyncService._pullReferenceData: $e');
++    }
++  }
++}
+diff --git a/lib/features/activities/data/repos/activities_repo.dart b/lib/features/activities/data/repos/activities_repo.dart
+index 9977bac..6ebb39d 100644
+--- a/lib/features/activities/data/repos/activities_repo.dart
++++ b/lib/features/activities/data/repos/activities_repo.dart
+@@ -1,6 +1,9 @@
+ import 'package:gymsystem/core/networking/api_error_handler.dart';
+ import 'package:gymsystem/core/networking/api_result.dart';
+ import 'package:gymsystem/core/networking/api_service.dart';
++import 'package:gymsystem/core/offline/offline_helper.dart';
++import 'package:gymsystem/core/offline/offline_store.dart';
++import 'package:gymsystem/core/offline/pending_op.dart';
+ import 'package:gymsystem/features/activities/data/models/activity_checkin_request_model.dart';
+ import 'package:gymsystem/features/activities/data/models/activity_checkin_response_model.dart';
+ import 'package:gymsystem/features/activities/data/models/make_activity_sub_request_model.dart';
+@@ -10,16 +13,41 @@ import 'package:gymsystem/features/register%20screen/data/models/activities_mode
+ 
+ class ActivitiesRepo {
+   final ApiService _apiService;
++  final OfflineStore _store = OfflineStore.instance;
+ 
+   ActivitiesRepo(this._apiService);
+ 
++  static const _activitiesKey = 'activities';
++
+   Future<ApiResult<List<ActivitiesModel>>> getAvailableActivities() async {
+     try {
+       final response = await _apiService.getAvailableActivities();
++      await _store.cacheLookup(
++        _activitiesKey,
++        response.map((e) => e.toJson()).toList(),
++      );
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (isOfflineFailure(handler)) {
++        final cached = await _store.cachedLookup(_activitiesKey);
++        if (cached != null) {
++          return ApiResult.success(
++            cached.map(ActivitiesModel.fromJson).toList(),
++          );
++        }
++      }
++      return ApiResult.failure(handler);
++    }
++  }
++
++  Future<ActivitiesModel?> _cachedActivity(int id) async {
++    final cached = await _store.cachedLookup(_activitiesKey);
++    if (cached == null) return null;
++    for (final a in cached) {
++      if (a['id'] == id) return ActivitiesModel.fromJson(a);
+     }
++    return null;
+   }
+ 
+   Future<ApiResult<ActivityCheckinResponseModel>> activitiesCheckin(
+@@ -31,21 +59,74 @@ class ActivitiesRepo {
+       );
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
++
++      final code = activityCheckinRequestModel.memberCode;
++      final activityId = activityCheckinRequestModel.activityId;
++      final member = await _store.cachedMember(code);
++      final activity = await _cachedActivity(activityId);
++
++      await _store.enqueue(OpType.activityCheckin, {
++        'memberCode': code,
++        'activityId': activityId,
++        'memberName': member?.name,
++      });
++
++      return ApiResult.success(
++        ActivityCheckinResponseModel(
++          id: -1,
++          memberCode: code,
++          memberName: member?.name ?? code,
++          activityName: activity?.name ?? '',
++          checkInTime: DateTime.now().toUtc(),
++          message: 'تم تسجيل الحضور (أوفلاين) وهيترفع للسيرفر لما النت يرجع',
++        ),
++      );
+     }
+   }
+ 
+   Future<ApiResult<MakeActivitySubResponseModel>> makeActivitySubscription(
+     MakeActivitySubRequestModel makeActivitySubRequestModel,
+   ) async {
+-    try {
+-      final response = await _apiService.activitiesSubscriptions(
+-        makeActivitySubRequestModel,
+-      );
+-      return ApiResult.success(response);
+-    } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++    final memberId = makeActivitySubRequestModel.memberId;
++
++    // عضو اتسجل أوفلاين (id مؤقت سالب): لازم الاشتراك يستنى لحد ما العضو يترفع.
++    if (memberId >= 0) {
++      try {
++        final response = await _apiService.activitiesSubscriptions(
++          makeActivitySubRequestModel,
++        );
++        return ApiResult.success(response);
++      } catch (error) {
++        final handler = ErrorHandler.handle(error);
++        if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
++      }
+     }
++
++    final activity = await _cachedActivity(
++      makeActivitySubRequestModel.activityId,
++    );
++    await _store.enqueue(OpType.activitySubscription, {
++      'memberId': memberId,
++      'activityId': makeActivitySubRequestModel.activityId,
++    });
++
++    final now = DateTime.now().toUtc();
++    return ApiResult.success(
++      MakeActivitySubResponseModel(
++        id: -1,
++        memberName: '',
++        activityName: activity?.name ?? '',
++        activitySchedule: activity?.schedule ?? '',
++        paidAmount: activity?.price ?? 0,
++        startDate: now,
++        endDate: now.add(Duration(days: activity?.durationDays ?? 0)),
++        totalSessions: activity?.maxSessions ?? 0,
++        remainingSessions: activity?.maxSessions ?? 0,
++        status: 'Pending',
++      ),
++    );
+   }
+ 
+   Future<ApiResult<List<MemberActivityLogedinModel>>>
+diff --git a/lib/features/home/data/repos/reception_repo.dart b/lib/features/home/data/repos/reception_repo.dart
+index 69abd98..5606ee7 100644
+--- a/lib/features/home/data/repos/reception_repo.dart
++++ b/lib/features/home/data/repos/reception_repo.dart
+@@ -1,6 +1,10 @@
+ import 'package:gymsystem/core/networking/api_error_handler.dart';
+ import 'package:gymsystem/core/networking/api_result.dart';
+ import 'package:gymsystem/core/networking/api_service.dart';
++import 'package:gymsystem/core/offline/offline_helper.dart';
++import 'package:gymsystem/core/offline/offline_renewal.dart';
++import 'package:gymsystem/core/offline/offline_store.dart';
++import 'package:gymsystem/core/offline/pending_op.dart';
+ import 'package:gymsystem/features/home/data/models/daily_visitiror_model.dart';
+ import 'package:gymsystem/features/home/data/models/member_checkin_model.dart';
+ import 'package:gymsystem/features/home/data/models/member_logedin_request_model.dart';
+@@ -10,8 +14,12 @@ import 'package:gymsystem/features/home/data/models/member_show_card_model.dart'
+ import 'package:gymsystem/features/home/data/models/session_response_model.dart';
+ import 'package:gymsystem/features/register%20screen/data/models/gym_subscription_response_model.dart';
+ 
++/// الـ repo ده بيشتغل أونلاين/أوفلاين:
++/// - أونلاين: نفس السلوك القديم، وبنحفظ بطاقة العضو في الكاش.
++/// - أوفلاين (مفيش اتصال): بنقرا من الكاش وبنحط العمليات في طابور يترفع بعدين.
+ class ReceptionRepo {
+   final ApiService _apiService;
++  final OfflineStore _store = OfflineStore.instance;
+ 
+   ReceptionRepo(this._apiService);
+ 
+@@ -22,7 +30,30 @@ class ReceptionRepo {
+       final response = await _apiService.membersCheckinByCode(memberCode);
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
++
++      // أوفلاين: لو العضو في الكاش نكمّل عادي.
++      // لو مش موجود مننفعش نقول "exists: false" لأن الشاشة هتفتح تسجيل عضو جديد
++      // بالغلط، فبنرجّع خطأ واضح.
++      final cached = await _store.cachedMember(memberCode);
++      if (cached == null) {
++        return ApiResult.failure(
++          offlineError(
++            'مفيش اتصال بالإنترنت، والعضو ده مش متخزن على الجهاز. '
++            'اكتب كوده وسجّله بعد رجوع النت.',
++          ),
++        );
++      }
++      return ApiResult.success(
++        MemberCheckintModel(
++          exists: true,
++          message: 'وضع أوفلاين: بيانات محفوظة على الجهاز',
++          memberId: cached.id,
++          memberName: cached.name,
++          memberCode: cached.code,
++        ),
++      );
+     }
+   }
+ 
+@@ -31,9 +62,15 @@ class ReceptionRepo {
+   ) async {
+     try {
+       final response = await _apiService.memberShowCard(memberCode);
++      await _store.cacheMember(response);
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (isOfflineFailure(handler)) {
++        final cached = await _store.cachedMember(memberCode);
++        if (cached != null) return ApiResult.success(cached);
++      }
++      return ApiResult.failure(handler);
+     }
+   }
+ 
+@@ -46,7 +83,52 @@ class ReceptionRepo {
+       );
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
++
++      final cached = await _store.cachedMember(memberCode);
++
++      // اشتراك منتهي حسب آخر بيانات محفوظة: ما نسجلش حصة أوفلاين.
++      final end = cached?.subscriptionEndDate;
++      if (end != null && end.isBefore(DateTime.now().toUtc())) {
++        return ApiResult.failure(
++          offlineError(
++            'اشتراك العضو منتهي (حسب آخر بيانات محفوظة). '
++            'جدّد الاشتراك بعد رجوع النت.',
++          ),
++        );
++      }
++
++      final now = DateTime.now().toUtc();
++      await _store.enqueue(OpType.memberCheckin, {
++        'memberCode': memberCode,
++        'memberName': cached?.name,
++      });
++
++      // نحدّث الكاش محلياً عشان المسح التاني أوفلاين يشوف الحصص الصح.
++      if (cached != null) {
++        final sessions = cached.remainingSessions;
++        await _store.cacheMember(
++          cached.copyWith(
++            remainingSessions: sessions == null
++                ? null
++                : (sessions - 1).clamp(0, sessions),
++            lastAttendanceTime: now,
++          ),
++        );
++      }
++
++      return ApiResult.success(
++        MemberLogedinResponseModel(
++          id: -1,
++          memberCode: memberCode,
++          memberName: cached?.name ?? memberCode,
++          packageNameAtCheckIn: cached?.packageName ?? '',
++          trainerNameAtCheckIn: cached?.trainerName,
++          statusAtCheckIn: 'Offline',
++          checkInTime: now,
++        ),
++      );
+     }
+   }
+ 
+@@ -64,7 +146,19 @@ class ReceptionRepo {
+       final response = await _apiService.sessionsCheckIn();
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
++
++      await _store.enqueue(OpType.dailySession, {});
++      return ApiResult.success(
++        SessionResponseModel(
++          id: -1,
++          date: DateTime.now().toUtc(),
++          feePerVisitor: 0,
++          visitorCount: 0,
++          totalRevenue: 0,
++        ),
++      );
+     }
+   }
+ 
+@@ -77,16 +171,44 @@ class ReceptionRepo {
+       );
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
++
++      await _store.enqueue(OpType.renewSubscription, {'memberId': memberId});
++      // تجديد نفس الاشتراك: نحدّث بيانات العضو المحفوظة عشان حصصه أوفلاين تشتغل.
++      await applyRenewalToCache(memberId: memberId);
++      final now = DateTime.now().toUtc();
++      return ApiResult.success(
++        GymSubscriptionResponseModel(
++          id: -1,
++          memberName: '',
++          memberCode: '',
++          packageName: '',
++          paidAmount: 0,
++          startDate: now,
++          endDate: now,
++          totalSessions: 0,
++          remainingSessions: 0,
++          status: 'Pending',
++        ),
++      );
+     }
+   }
+ 
+   Future<ApiResult<DailyVisitirorModel>> dailyVisitorsToday() async {
+     try {
+       final response = await _apiService.dailyVisitorsToday();
++      await _store.cacheLookup('dailyVisitors', [response.toJson()]);
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (isOfflineFailure(handler)) {
++        final cached = await _store.cachedLookup('dailyVisitors');
++        if (cached != null && cached.isNotEmpty) {
++          return ApiResult.success(DailyVisitirorModel.fromJson(cached.first));
++        }
++      }
++      return ApiResult.failure(handler);
+     }
+   }
+ }
+diff --git a/lib/features/register screen/data/repos/register_repo.dart b/lib/features/register screen/data/repos/register_repo.dart
+index f407993..30140ed 100644
+--- a/lib/features/register screen/data/repos/register_repo.dart	
++++ b/lib/features/register screen/data/repos/register_repo.dart	
+@@ -63,8 +63,13 @@ import 'package:flutter/material.dart';
+ import 'package:gymsystem/core/networking/api_error_handler.dart';
+ import 'package:gymsystem/core/networking/api_result.dart';
+ import 'package:gymsystem/core/networking/api_service.dart';
++import 'package:gymsystem/core/offline/offline_helper.dart';
++import 'package:gymsystem/core/offline/offline_renewal.dart';
++import 'package:gymsystem/core/offline/offline_store.dart';
++import 'package:gymsystem/core/offline/pending_op.dart';
+ import 'package:gymsystem/features/activities/data/models/make_activity_sub_request_model.dart';
+ import 'package:gymsystem/features/activities/data/models/make_activity_sub_response_model.dart';
++import 'package:gymsystem/features/home/data/models/member_show_card_model.dart';
+ import 'package:gymsystem/features/register%20screen/data/models/activities_model.dart';
+ import 'package:gymsystem/features/register%20screen/data/models/create_member_model.dart';
+ import 'package:gymsystem/features/register%20screen/data/models/gym_subscription_model.dart';
+@@ -73,27 +78,63 @@ import 'package:gymsystem/features/register%20screen/data/models/member_details_
+ import 'package:gymsystem/features/register%20screen/data/models/package_model.dart';
+ import 'package:gymsystem/features/register%20screen/data/models/trainers_model.dart';
+ 
++/// تسجيل الأعضاء والاشتراكات بيشتغل أونلاين/أوفلاين:
++/// - الباقات/المدربين/الأنشطة بتتخزن محلياً وبتتقرا من الكاش لو مفيش نت.
++/// - عضو جديد أوفلاين بياخد id مؤقت (سالب) وبيتحط في الطابور.
++/// - أي اشتراك لعضو id بتاعه مؤقت بيستنى في الطابور لحد ما العضو يترفع.
+ class RegisterRepo {
+   final ApiService _apiService;
++  final OfflineStore _store = OfflineStore.instance;
++
+   RegisterRepo(this._apiService);
+ 
++  static const _activitiesKey = 'activities';
++  static String _packagesKey(int gender) => 'packages_$gender';
++  static String _trainersKey(int gender) => 'trainers_$gender';
++
+   Future<ApiResult<List<TrainersModel>>> getAvailableTrainers(int gymId) async {
+     try {
+       final response = await _apiService.getAvailableTrainers(gymId);
++      await _store.cacheLookup(
++        _trainersKey(gymId),
++        response.map((e) => e.toJson()).toList(),
++      );
+       return ApiResult.success(response);
+     } catch (error, st) {
+       debugPrint('getAvailableTrainers: $error\n$st');
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (isOfflineFailure(handler)) {
++        final cached = await _store.cachedLookup(_trainersKey(gymId));
++        if (cached != null) {
++          return ApiResult.success(
++            cached.map(TrainersModel.fromJson).toList(),
++          );
++        }
++      }
++      return ApiResult.failure(handler);
+     }
+   }
+ 
+   Future<ApiResult<List<PackageModel>>> getAvailablePackages(int gymId) async {
+     try {
+       final response = await _apiService.getAvailablePackages(gymId);
++      await _store.cacheLookup(
++        _packagesKey(gymId),
++        response.map((e) => e.toJson()).toList(),
++      );
+       return ApiResult.success(response);
+     } catch (error, st) {
+       debugPrint('getAvailablePackages: $error\n$st');
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (isOfflineFailure(handler)) {
++        final cached = await _store.cachedLookup(_packagesKey(gymId));
++        if (cached != null) {
++          return ApiResult.success(
++            cached.map(PackageModel.fromJson).toList(),
++          );
++        }
++      }
++      return ApiResult.failure(handler);
+     }
+   }
+ 
+@@ -104,36 +145,128 @@ class RegisterRepo {
+   ) async {
+     try {
+       final response = await _apiService.getAvailableActivities();
++      await _store.cacheLookup(
++        _activitiesKey,
++        response.map((e) => e.toJson()).toList(),
++      );
+       return ApiResult.success(response);
+     } catch (error, st) {
+       debugPrint('getAvailableActivities: $error\n$st');
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (isOfflineFailure(handler)) {
++        final cached = await _store.cachedLookup(_activitiesKey);
++        if (cached != null) {
++          return ApiResult.success(
++            cached.map(ActivitiesModel.fromJson).toList(),
++          );
++        }
++      }
++      return ApiResult.failure(handler);
++    }
++  }
++
++  Future<PackageModel?> _cachedPackage(int id) async {
++    for (final gender in const [1, 2]) {
++      final cached = await _store.cachedLookup(_packagesKey(gender));
++      if (cached == null) continue;
++      for (final p in cached) {
++        if (p['id'] == id) return PackageModel.fromJson(p);
++      }
+     }
++    return null;
++  }
++
++  Future<ActivitiesModel?> _cachedActivity(int id) async {
++    final cached = await _store.cachedLookup(_activitiesKey);
++    if (cached == null) return null;
++    for (final a in cached) {
++      if (a['id'] == id) return ActivitiesModel.fromJson(a);
++    }
++    return null;
+   }
+ 
+   Future<ApiResult<GymSubscriptionResponseModel>> createNewSubscription(
+     GymSubscriptionModel gymSubscriptionModel,
+   ) async {
+-    try {
+-      final response = await _apiService.createNewSubscription(
+-        gymSubscriptionModel,
+-      );
+-      return ApiResult.success(response);
+-    } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++    // عضو اتسجل أوفلاين (id مؤقت سالب): الاشتراك لازم يستنى في الطابور.
++    if (gymSubscriptionModel.memberId >= 0) {
++      try {
++        final response = await _apiService.createNewSubscription(
++          gymSubscriptionModel,
++        );
++        return ApiResult.success(response);
++      } catch (error) {
++        final handler = ErrorHandler.handle(error);
++        if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
++      }
+     }
++
++    final package = await _cachedPackage(gymSubscriptionModel.packageId);
++    await _store.enqueue(OpType.gymSubscription, {
++      'memberId': gymSubscriptionModel.memberId,
++      'packageId': gymSubscriptionModel.packageId,
++      'trainerId': gymSubscriptionModel.trainerId,
++    });
++    // نحدّث بيانات العضو المحفوظة (عضو جديد أو اشتراكه منتهي)
++    // عشان حصصه أوفلاين تشتغل على طول.
++    await applyRenewalToCache(
++      memberId: gymSubscriptionModel.memberId,
++      package: package,
++      trainerId: gymSubscriptionModel.trainerId,
++    );
++
++    final now = DateTime.now().toUtc();
++    return ApiResult.success(
++      GymSubscriptionResponseModel(
++        id: -1,
++        memberName: '',
++        memberCode: '',
++        packageName: package?.name ?? '',
++        paidAmount: package?.price ?? 0,
++        startDate: now,
++        endDate: now.add(Duration(days: package?.durationDays ?? 0)),
++        totalSessions: package?.maxSessions ?? 0,
++        remainingSessions: package?.maxSessions ?? 0,
++        status: 'Pending',
++      ),
++    );
+   }
+ 
+   Future<ApiResult<MakeActivitySubResponseModel>> createActivitySubscription(
+     MakeActivitySubRequestModel model,
+   ) async {
+-    try {
+-      final response = await _apiService.activitiesSubscriptions(model);
+-      return ApiResult.success(response);
+-    } catch (error, st) {
+-      debugPrint('createActivitySubscription: $error\n$st');
+-      return ApiResult.failure(ErrorHandler.handle(error));
++    if (model.memberId >= 0) {
++      try {
++        final response = await _apiService.activitiesSubscriptions(model);
++        return ApiResult.success(response);
++      } catch (error, st) {
++        debugPrint('createActivitySubscription: $error\n$st');
++        final handler = ErrorHandler.handle(error);
++        if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
++      }
+     }
++
++    final activity = await _cachedActivity(model.activityId);
++    await _store.enqueue(OpType.activitySubscription, {
++      'memberId': model.memberId,
++      'activityId': model.activityId,
++    });
++
++    final now = DateTime.now().toUtc();
++    return ApiResult.success(
++      MakeActivitySubResponseModel(
++        id: -1,
++        memberName: '',
++        activityName: activity?.name ?? '',
++        activitySchedule: activity?.schedule ?? '',
++        paidAmount: activity?.price ?? 0,
++        startDate: now,
++        endDate: now.add(Duration(days: activity?.durationDays ?? 0)),
++        totalSessions: activity?.maxSessions ?? 0,
++        remainingSessions: activity?.maxSessions ?? 0,
++        status: 'Pending',
++      ),
++    );
+   }
+ 
+   Future<ApiResult<MemberDetailsModel>> createNewMember(
+@@ -143,7 +276,53 @@ class RegisterRepo {
+       final response = await _apiService.createNewMember(createMemberModel);
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
++
++      // الكاش فيه كل الأعضاء المعروفين، فنمنع تكرار الكود قبل ما نحفظه.
++      final existing = await _store.cachedMember(createMemberModel.code);
++      if (existing != null) {
++        return ApiResult.failure(
++          offlineError('الكود ${createMemberModel.code} مستخدم لعضو تاني.'),
++        );
++      }
++
++      // id مؤقت سالب: بيتربط بالـ id الحقيقي بعد الرفع.
++      final tempId = -DateTime.now().millisecondsSinceEpoch;
++      final genderLabel = createMemberModel.gender == 2 ? 'Female' : 'Male';
++
++      await _store.enqueue(OpType.createMember, {
++        'member': createMemberModel.toJson(),
++        'tempId': tempId,
++        'name': createMemberModel.name,
++      });
++
++      // نخزنه في كاش الأعضاء عشان يتسجل له حصص أوفلاين فوراً.
++      await _store.cacheMember(
++        MemberShowCardModel(
++          id: tempId,
++          code: createMemberModel.code,
++          name: createMemberModel.name,
++          phone: createMemberModel.phone,
++          gender: genderLabel,
++        ),
++      );
++
++      return ApiResult.success(
++        MemberDetailsModel(
++          id: tempId,
++          code: createMemberModel.code,
++          name: createMemberModel.name,
++          gender: genderLabel,
++          phone: createMemberModel.phone,
++          emergencyPhone: createMemberModel.emergencyPhone,
++          email: createMemberModel.email,
++          dateOfBirth: createMemberModel.dateOfBirth == null
++              ? null
++              : DateTime.tryParse(createMemberModel.dateOfBirth!),
++          createdAt: DateTime.now().toUtc(),
++        ),
++      );
+     }
+   }
+ }
+diff --git a/lib/main.dart b/lib/main.dart
+index 6c7a54d..3b1c902 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -3,6 +3,10 @@ import 'package:flutter_localizations/flutter_localizations.dart';
+ import 'package:google_fonts/google_fonts.dart';
+ import 'package:gymsystem/core/di/dependency_injection.dart';
+ import 'package:gymsystem/core/helper/constants.dart';
++import 'package:gymsystem/core/offline/sync_banner.dart';
++import 'package:gymsystem/core/offline/sync_service.dart';
++import 'package:sqflite_common_ffi/sqflite_ffi.dart'
++    show sqfliteFfiInit, databaseFactory, databaseFactoryFfi;
+ import 'package:gymsystem/core/helper/shared_pref_helper.dart';
+ import 'package:gymsystem/core/routing/app_routing.dart';
+ import 'package:gymsystem/core/routing/routes.dart';
+@@ -57,9 +61,18 @@ Future<void> main() async {
+       _log('1 checkIfLoggedInUser');
+       await checkIfLoggedInUser();
+ 
++      // SQLite على الديسكتوب (ويندوز/لينكس/ماك) محتاج ffi.
++      if (_isDesktop) {
++        sqfliteFfiInit();
++        databaseFactory = databaseFactoryFfi;
++      }
++
+       _log('2 setupGetIt');
+       await setupGetIt();
+ 
++      _log('2b offline sync');
++      await getIt<SyncService>().start();
++
+       _log('3 timezones');
+       tzdata.initializeTimeZones();
+ 
+@@ -110,8 +123,17 @@ class MyApp extends StatelessWidget {
+         GlobalWidgetsLocalizations.delegate,
+         GlobalCupertinoLocalizations.delegate,
+       ],
+-      builder: (context, child) =>
+-          Directionality(textDirection: TextDirection.rtl, child: child!),
++      builder: (context, child) => Directionality(
++        textDirection: TextDirection.rtl,
++        child: Stack(
++          fit: StackFit.expand,
++          children: [
++            child!,
++            // شريط حالة الأوفلاين: عدد العمليات المعلقة والفاشلة
++            const Positioned(left: 16, bottom: 16, child: SyncBanner()),
++          ],
++        ),
++      ),
+       theme: ThemeData(
+         colorScheme: ColorScheme.dark(
+           primary: AppColors.primary,

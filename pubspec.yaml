@@ -2,7 +2,7 @@ name: gymsystem
 description: "A new Flutter project."
 publish_to: "none"
 
-version: 1.0.5+6
+version: 1.0.6+7
 
 environment:
   sdk: ^3.13.2
@@ -32,6 +32,10 @@ dependencies:
   skeletonizer: ^3.0.0
   timezone: ^0.11.2
   window_manager: ^0.5.2
+  sqflite: ^2.4.6
+  sqflite_common_ffi: ^2.4.7
+  path: ^1.9.1
+  path_provider: ^2.1.6
 
 dev_dependencies:
   build_runner: ^2.16.1

@@ -61,7 +61,7 @@ abstract class ApiService {
     @Path("memberId") int memberId,
   );
 
-  @PUT('Members/{id}') // تأكد من الـ method والمسار من Swagger
+  @PUT('Members/{id}')
   Future<CreateMemberModel> updateMember(
     @Path('id') int id,
     @Body() CreateMemberModel body,
@@ -73,9 +73,7 @@ abstract class ApiService {
   Future<List<PackageModel>> getAvailablePackages(@Query("gender") int gender);
 
   @GET(ApiConstants.activities)
-  Future<List<ActivitiesModel>> getAvailableActivities(
-    // @Query("gender") int gender,
-  );
+  Future<List<ActivitiesModel>> getAvailableActivities();
 
   @GET(ApiConstants.trainers)
   Future<List<TrainersModel>> getAvailableTrainers(@Query("gender") int gender);

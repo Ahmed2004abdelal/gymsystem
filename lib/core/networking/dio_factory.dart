@@ -17,11 +17,14 @@ class DioFactory {
 
   static Dio getDio() {
     const timeOut = Duration(seconds: 30);
+    // مهلة الاتصال قصيرة: لو مفيش نت نعرف في 5 ثواني ونكمل أوفلاين
+    // بدل ما الريسيبشن يستنى 30 ثانية.
+    const connectTimeOut = Duration(seconds: 5);
 
     if (dio == null) {
       dio = Dio()
         ..options.baseUrl = Env.apiUrl
-        ..options.connectTimeout = timeOut
+        ..options.connectTimeout = connectTimeOut
         ..options.receiveTimeout = timeOut;
       addDioInterceptor();
     }
@@ -92,8 +95,14 @@ class _AuthInterceptor extends QueuedInterceptor {
     }
 
     try {
-      // Dio نضيف من غير interceptors
-      final refreshDio = Dio(BaseOptions(baseUrl: _dio.options.baseUrl));
+      // Dio نضيف من غير interceptors (بمهلة قصيرة عشان ما نعلّقش لو النت ضعيف)
+      final refreshDio = Dio(
+        BaseOptions(
+          baseUrl: _dio.options.baseUrl,
+          connectTimeout: const Duration(seconds: 5),
+          receiveTimeout: const Duration(seconds: 15),
+        ),
+      );
       final api = ApiService(refreshDio);
 
       final res = await api.refreshToken(
@@ -110,6 +119,13 @@ class _AuthInterceptor extends QueuedInterceptor {
       );
 
       return _retry(err, res.token!, handler);
+    } on DioException catch (e) {
+      // نخرّج المستخدم بس لو السيرفر رفض الـ refresh token فعلاً (منتهي/غلط).
+      // أي مشكلة تانية (مفيش نت، timeout، خطأ 5xx مؤقت) ما تخرّجوش.
+      final code = e.response?.statusCode;
+      final rejected = code == 400 || code == 401 || code == 403;
+      if (rejected) await _logout();
+      return handler.next(err);
     } catch (_) {
       await _logout();
       return handler.next(err);
@@ -132,6 +148,9 @@ class _AuthInterceptor extends QueuedInterceptor {
   }
 
   Future<void> _logout() async {
+    // التوكنز متخزنة في الـ secure storage، لازم تتمسح هي كمان
+    // (قبل كده كان بيتمسح الـ SharedPreferences بس والتوكن القديم يفضل).
+    await SharedPrefHelper.clearAllSecuredData();
     await SharedPrefHelper.clearAllData();
     DioFactory.onSessionExpired?.call();
   }

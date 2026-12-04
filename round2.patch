@@ -1,0 +1,376 @@
+--- a/lib/core/offline/offline_store.dart
++++ b/lib/core/offline/offline_store.dart
+@@ -41,14 +41,39 @@
+     final path = p.join(dir.path, 'heavy_offline.db');
+     return openDatabase(
+       path,
+-      version: 1,
++      version: 2,
++      onUpgrade: (db, oldVersion, newVersion) async {
++        if (oldVersion < 2) {
++          // v2: عمود الاسم (للبحث) وعمود row_json (بيانات صف جدول المشتركين).
++          await db.execute(
++            "ALTER TABLE members ADD COLUMN name TEXT NOT NULL DEFAULT ''",
++          );
++          await db.execute('ALTER TABLE members ADD COLUMN row_json TEXT');
++          final old = await db.query('members', columns: ['code', 'data']);
++          final batch = db.batch();
++          for (final r in old) {
++            try {
++              final m = jsonDecode(r['data'] as String) as Map;
++              batch.update(
++                'members',
++                {'name': (m['name'] ?? '').toString()},
++                where: 'code = ?',
++                whereArgs: [r['code']],
++              );
++            } catch (_) {}
++          }
++          await batch.commit(noResult: true);
++        }
++      },
+       onCreate: (db, version) async {
+         await db.execute('''
+           CREATE TABLE members (
+             code TEXT PRIMARY KEY,
+             id INTEGER NOT NULL,
+             data TEXT NOT NULL,
+-            gen INTEGER NOT NULL DEFAULT 0
++            gen INTEGER NOT NULL DEFAULT 0,
++            name TEXT NOT NULL DEFAULT '',
++            row_json TEXT
+           )''');
+         await db.execute('CREATE INDEX idx_members_id ON members(id)');
+         await db.execute('''
+@@ -259,8 +284,13 @@
+     return int.tryParse(rows.first['value'] as String? ?? '') ?? 0;
+   }
+ 
+-  Future<void> cacheMember(MemberShowCardModel member) =>
+-      cacheMembers([member]);
++  Future<void> cacheMember(
++    MemberShowCardModel member, {
++    Map<String, dynamic>? row,
++  }) => cacheMembers(
++    [member],
++    rows: row == null ? null : {_norm(member.code): row},
++  );
+ 
+   /// بيحفظ/يحدّث الأعضاء في الكاش (دفعة واحدة).
+   /// [gen]: رقم دورة السحب الكاملة (بيستخدمه [purgeMembersBefore]).
+@@ -270,6 +300,7 @@
+     int? gen,
+     Set<String>? skipCodes,
+     Set<int>? skipIds,
++    Map<String, Map<String, dynamic>>? rows,
+   }) async {
+     if (members.isEmpty) return;
+     final db = await _database;
+@@ -280,12 +311,24 @@
+         final code = _norm(m.code);
+         if (skipCodes != null && skipCodes.contains(code)) continue;
+         if (skipIds != null && skipIds.contains(m.id)) continue;
+-        batch.insert('members', {
+-          'code': code,
+-          'id': m.id,
+-          'data': jsonEncode(m.toJson()),
+-          'gen': g,
+-        }, conflictAlgorithm: ConflictAlgorithm.replace);
++        final row = rows?[code];
++        // upsert: لو مفيش row جديد بنحتفظ بالقديم (بيانات صف الجدول).
++        batch.rawInsert(
++          'INSERT INTO members (code, id, data, gen, name, row_json) '
++          'VALUES (?, ?, ?, ?, ?, ?) '
++          'ON CONFLICT(code) DO UPDATE SET '
++          'id = excluded.id, data = excluded.data, gen = excluded.gen, '
++          'name = excluded.name, '
++          'row_json = COALESCE(excluded.row_json, members.row_json)',
++          [
++            code,
++            m.id,
++            jsonEncode(m.toJson()),
++            g,
++            m.name,
++            row == null ? null : jsonEncode(row),
++          ],
++        );
+       }
+       await batch.commit(noResult: true);
+     });
+@@ -303,14 +346,106 @@
+     return next;
+   }
+ 
+-  /// بيمسح الأعضاء اللي اتحذفوا من السيرفر (ما ظهروش في آخر سحب كامل).
+-  /// الأعضاء اللي اتسجلوا أوفلاين (id سالب) بيفضلوا لحد ما يترفعوا.
+-  Future<void> purgeMembersBefore(int gen) async {
++  /// بيمسح الأعضاء اللي مش موجودين على السيرفر (ما ظهروش في آخر سحب كامل).
++  /// الاستثناء الوحيد [keepCodes]: أعضاء لسه عملية تسجيلهم في الطابور
++  /// (اتسجلوا أوفلاين وما اترفعوش). أي عضو تاني قديم بيتمسح، حتى لو id بتاعه سالب.
++  Future<void> purgeMembersBefore(
++    int gen, {
++    Set<String> keepCodes = const {},
++  }) async {
+     final db = await _database;
+-    await db.delete('members', where: 'gen < ? AND id >= 0', whereArgs: [gen]);
++    final stale = await db.query(
++      'members',
++      columns: ['code'],
++      where: 'gen < ?',
++      whereArgs: [gen],
++    );
++    final batch = db.batch();
++    var any = false;
++    for (final r in stale) {
++      final code = r['code'] as String;
++      if (keepCodes.contains(code)) continue;
++      batch.delete('members', where: 'code = ?', whereArgs: [code]);
++      any = true;
++    }
++    if (!any) return;
++    await batch.commit(noResult: true);
+     await _refreshCounts();
+   }
+ 
++  /// صفحة من جدول المشتركين (للشاشة وهي أوفلاين). الترتيب من الأقدم للأحدث
++  /// زي السيرفر (الشاشة نفسها بتقلبه)، والأعضاء اللي اتسجلوا أوفلاين في الآخر.
++  Future<({List<Map<String, dynamic>> items, int total})> membersPage(
++    int page,
++    int size,
++    String? term,
++  ) async {
++    final db = await _database;
++    final t = (term ?? '').trim().toLowerCase();
++    final args = <Object?>[];
++    var where = '';
++    if (t.isNotEmpty) {
++      final escaped = t
++          .replaceAll('!', '!!')
++          .replaceAll('%', '!%')
++          .replaceAll('_', '!_');
++      final like = '%$escaped%';
++      where =
++          "WHERE LOWER(name) LIKE ? ESCAPE '!' OR LOWER(code) LIKE ? ESCAPE '!'";
++      args
++        ..add(like)
++        ..add(like);
++    }
++    const order =
++        'ORDER BY (id < 0) ASC, CASE WHEN id >= 0 THEN id ELSE -id END ASC';
++    final total =
++        Sqflite.firstIntValue(
++          await db.rawQuery('SELECT COUNT(*) FROM members $where', args),
++        ) ??
++        0;
++    final rows = await db.rawQuery(
++      'SELECT data, row_json FROM members $where $order LIMIT ? OFFSET ?',
++      [...args, size, (page - 1) * size],
++    );
++    final items = <Map<String, dynamic>>[];
++    for (final r in rows) {
++      try {
++        final card = withFreshStatus(
++          MemberShowCardModel.fromJson(
++            Map<String, dynamic>.from(jsonDecode(r['data'] as String) as Map),
++          ),
++        );
++        final raw = r['row_json'] as String?;
++        final extra = raw == null
++            ? <String, dynamic>{}
++            : Map<String, dynamic>.from(jsonDecode(raw) as Map);
++        items.add({
++          'id': card.id,
++          'code': card.code,
++          'name': card.name,
++          'gender': card.gender,
++          'phone': card.phone,
++          'emergencyPhone': extra['emergencyPhone'],
++          'email': extra['email'],
++          'dateOfBirth': extra['dateOfBirth'],
++          'createdAt': extra['createdAt'],
++          'packageName': card.packageName,
++          'subscriptionStatus': card.subscriptionStatus,
++          'subscriptionEndDate': card.subscriptionEndDate
++              ?.toUtc()
++              .toIso8601String(),
++          'remainingDays': card.remainingDays,
++          'totalSessions': card.totalSessions,
++          'remainingSessions': card.remainingSessions,
++          'trainerName': card.trainerName,
++        });
++      } catch (e) {
++        debugPrint('OfflineStore.membersPage: bad row: $e');
++      }
++    }
++    return (items: items, total: total);
++  }
++
+   Future<MemberShowCardModel?> cachedMember(String code) async {
+     final db = await _database;
+     final rows = await db.query(
+--- a/lib/core/offline/sync_service.dart
++++ b/lib/core/offline/sync_service.dart
+@@ -312,6 +312,10 @@
+       while (page <= totalPages && page <= maxPages) {
+         final res = await _api.getClientsTable(page, pageSize, null);
+         totalPages = res.totalPages;
++        // بيانات صف الجدول كاملة (الإيميل وتاريخ الميلاد...) عشان شاشة المشتركين أوفلاين.
++        final rows = <String, Map<String, dynamic>>{
++          for (final m in res.items) m.code.trim().toLowerCase(): m.toJson(),
++        };
+         final cards = res.items.map((m) {
+           DateTime? end;
+           try {
+@@ -337,12 +341,17 @@
+           gen: gen,
+           skipCodes: protected.codes,
+           skipIds: protected.ids,
++          rows: rows,
+         );
+         page++;
+       }
+-      // سحب كامل ومفيش عمليات معلقة: نمسح الأعضاء اللي اتحذفوا من السيرفر.
+-      if (totalPages <= maxPages && (await _store.queue()).isEmpty) {
+-        await _store.purgeMembersBefore(gen);
++      // سحب كامل: نمسح من الجهاز أي عضو مش موجود على السيرفر (اتحذف).
++      // الاستثناء: أعضاء لسه عملية تسجيلهم في الطابور وما اترفعتش.
++      if (totalPages <= maxPages) {
++        await _store.purgeMembersBefore(
++          gen,
++          keepCodes: (await _store.pendingMemberKeys()).codes,
++        );
+       }
+       debugPrint(
+         'SyncService: members pull done (${_store.membersCount.value} members cached)',
+--- a/lib/core/offline/member_cache_refresh.dart
++++ b/lib/core/offline/member_cache_refresh.dart
+@@ -12,11 +12,12 @@
+   ApiService api,
+   String memberCode, {
+   bool attendanceDone = false,
++  Map<String, dynamic>? row,
+ }) async {
+   final store = OfflineStore.instance;
+   try {
+     final card = await api.memberShowCard(memberCode);
+-    await store.cacheMember(card);
++    await store.cacheMember(card, row: row);
+   } catch (e) {
+     debugPrint('refreshMemberCache($memberCode) failed: $e');
+     if (!attendanceDone) return;
+--- a/lib/features/register screen/data/repos/register_repo.dart
++++ b/lib/features/register screen/data/repos/register_repo.dart
+@@ -279,7 +279,9 @@
+     try {
+       final response = await _apiService.createNewMember(createMemberModel);
+       // عضو جديد اتسجل أونلاين: نخزّنه على الجهاز عشان يتمسح أوفلاين بعد كده.
+-      unawaited(refreshMemberCache(_apiService, response.code));
++      unawaited(
++        refreshMemberCache(_apiService, response.code, row: response.toJson()),
++      );
+       return ApiResult.success(response);
+     } catch (error) {
+       final handler = ErrorHandler.handle(error);
+@@ -304,18 +306,7 @@
+       });
+ 
+       // نخزنه في كاش الأعضاء عشان يتسجل له حصص أوفلاين فوراً.
+-      await _store.cacheMember(
+-        MemberShowCardModel(
+-          id: tempId,
+-          code: createMemberModel.code,
+-          name: createMemberModel.name,
+-          phone: createMemberModel.phone,
+-          gender: genderLabel,
+-        ),
+-      );
+-
+-      return ApiResult.success(
+-        MemberDetailsModel(
++      final details = MemberDetailsModel(
+           id: tempId,
+           code: createMemberModel.code,
+           name: createMemberModel.name,
+@@ -327,8 +318,18 @@
+               ? null
+               : DateTime.tryParse(createMemberModel.dateOfBirth!),
+           createdAt: DateTime.now().toUtc(),
++      );
++      await _store.cacheMember(
++        MemberShowCardModel(
++          id: tempId,
++          code: createMemberModel.code,
++          name: createMemberModel.name,
++          phone: createMemberModel.phone,
++          gender: genderLabel,
+         ),
++        row: details.toJson(),
+       );
++      return ApiResult.success(details);
+     }
+   }
+ }
+--- a/lib/features/register screen/data/repos/clients_table_repo.dart
++++ b/lib/features/register screen/data/repos/clients_table_repo.dart
+@@ -1,6 +1,9 @@
+ import 'package:gymsystem/core/networking/api_error_handler.dart';
+ import 'package:gymsystem/core/networking/api_result.dart';
+ import 'package:gymsystem/core/networking/api_service.dart';
++import 'package:gymsystem/core/offline/offline_helper.dart';
++import 'package:gymsystem/core/offline/offline_store.dart';
++import 'package:gymsystem/features/register%20screen/data/models/member_details_model.dart';
+ import 'package:gymsystem/features/register%20screen/data/models/clients%20table/clients_table_model.dart';
+ 
+ class ClientsTableRepo {
+@@ -21,7 +24,29 @@
+       );
+       return ApiResult.success(response);
+     } catch (error) {
+-      return ApiResult.failure(ErrorHandler.handle(error));
++      final handler = ErrorHandler.handle(error);
++      // أوفلاين: نعرض المشتركين المحفوظين على الجهاز (SQLite).
++      final store = OfflineStore.instance;
++      if (isOfflineFailure(handler) && store.membersCount.value > 0) {
++        try {
++          final res = await store.membersPage(
++            pageNumber,
++            pageSize,
++            searchTerm,
++          );
++          final pages = res.total == 0 ? 1 : (res.total / pageSize).ceil();
++          return ApiResult.success(
++            ClientsTableModel(
++              totalCount: res.total,
++              pageNumber: pageNumber,
++              pageSize: pageSize,
++              totalPages: pages,
++              items: res.items.map(MemberDetailsModel.fromJson).toList(),
++            ),
++          );
++        } catch (_) {}
++      }
++      return ApiResult.failure(handler);
+     }
+   }
+ }
+--- a/lib/features/login/logic/login_cubit.dart
++++ b/lib/features/login/logic/login_cubit.dart
+@@ -1,7 +1,9 @@
+ import 'package:bloc/bloc.dart';
+ import 'package:gymsystem/core/helper/constants.dart';
++import 'package:gymsystem/core/di/dependency_injection.dart';
+ import 'package:gymsystem/core/helper/shared_pref_helper.dart';
+ import 'package:gymsystem/core/networking/api_result.dart';
++import 'package:gymsystem/core/offline/sync_service.dart';
+ import 'package:gymsystem/features/login/data/models/login_request_model.dart';
+ import 'package:gymsystem/features/login/data/repos/login_repo.dart';
+ import 'package:gymsystem/features/login/logic/login_state.dart';
+@@ -25,6 +27,8 @@
+         );
+         SharedPrefHelper.setSecuredString(SharedPrefKeys.userToken, data.token);
+         emit(const LoginState.success());
++        // أول ما نسجل دخول: نزامن مع السيرفر فوراً (بدل ما نستنى الدورة الدورية).
++        Future.delayed(const Duration(seconds: 2), getIt<SyncService>().flushSoon);
+       },
+       failure: (error) =>
+           emit(LoginState.failure(error.apiErrorModel.getAllErrorMessages())),

@@ -1,0 +1,73 @@
+--- a/lib/core/offline/offline_renewal.dart
++++ b/lib/core/offline/offline_renewal.dart
+@@ -1,4 +1,5 @@
+ import 'package:gymsystem/core/offline/offline_store.dart';
++import 'package:gymsystem/core/offline/pending_op.dart';
+ import 'package:gymsystem/features/register%20screen/data/models/package_model.dart';
+ import 'package:gymsystem/features/register%20screen/data/models/trainers_model.dart';
+ 
+@@ -24,7 +25,11 @@
+ 
+   final now = DateTime.now().toUtc();
+   final end = member.subscriptionEndDate;
+-  if (end != null && end.isAfter(now)) return false; // لسه شغال
++  // لسه شغال فعلاً = التاريخ ما خلصش *و* الحصص ما خلصتش.
++  // (حصص خلصت مع تاريخ ساري = اشتراك منتهي برضه، زي ما السيرفر بيعتبره.)
++  final exhausted = (member.totalSessions ?? 0) > 0 &&
++      (member.remainingSessions ?? 0) <= 0;
++  if (end != null && end.isAfter(now) && !exhausted) return false;
+ 
+   var pkg = package;
+   if (pkg == null && member.packageName != null) {
+@@ -70,3 +75,17 @@
+   );
+   return true;
+ }
++
++/// فيه تجديد/اشتراك للعضو ده لسه في الطابور ما اترفعش؟
++/// بنستخدمه عشان ما نسجلش تجديد مرتين لنفس العضو أوفلاين.
++Future<bool> hasPendingRenewal(int memberId) async {
++  final ops = await OfflineStore.instance.queue();
++  for (final op in ops) {
++    if (op.type != OpType.renewSubscription &&
++        op.type != OpType.gymSubscription) {
++      continue;
++    }
++    if (op.payload['memberId'] == memberId) return true;
++  }
++  return false;
++}
+--- a/lib/features/home/data/repos/reception_repo.dart
++++ b/lib/features/home/data/repos/reception_repo.dart
+@@ -205,6 +205,14 @@
+       final handler = ErrorHandler.handle(error);
+       if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
+ 
++      if (await hasPendingRenewal(memberId)) {
++        return ApiResult.failure(
++          offlineError(
++            'تجديد العضو ده اتسجل بالفعل وفي انتظار الرفع. '
++            'مش هينفع تجدد تاني لحد ما النت يرجع ويتزامن.'
++          ),
++        );
++      }
+       await _store.enqueue(OpType.renewSubscription, {'memberId': memberId});
+       // تجديد نفس الاشتراك: نحدّث بيانات العضو المحفوظة عشان حصصه أوفلاين تشتغل.
+       await applyRenewalToCache(memberId: memberId);
+--- a/lib/features/register screen/data/repos/register_repo.dart
++++ b/lib/features/register screen/data/repos/register_repo.dart
+@@ -206,6 +206,14 @@
+     }
+ 
+     final package = await _cachedPackage(gymSubscriptionModel.packageId);
++    if (await hasPendingRenewal(gymSubscriptionModel.memberId)) {
++      return ApiResult.failure(
++        offlineError(
++          'تجديد العضو ده اتسجل بالفعل وفي انتظار الرفع. '
++            'مش هينفع تجدد تاني لحد ما النت يرجع ويتزامن.'
++        ),
++      );
++    }
+     await _store.enqueue(OpType.gymSubscription, {
+       'memberId': gymSubscriptionModel.memberId,
+       'packageId': gymSubscriptionModel.packageId,

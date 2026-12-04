@@ -1,0 +1,499 @@
+--- a/lib/features/home/ui/widgets/member_card.dart
++++ b/lib/features/home/ui/widgets/member_card.dart
+@@ -10,8 +10,10 @@
+ import 'package:gymsystem/core/theme/app_text_style.dart';
+ import 'package:gymsystem/features/home/data/models/member_show_card_model.dart';
+ import 'package:gymsystem/features/home/logic/reception_cubit.dart';
++import 'package:gymsystem/features/home/logic/member_activities_cubit.dart';
+ import 'package:gymsystem/features/home/logic/reception_state.dart';
+ import 'package:gymsystem/features/home/ui/widgets/member_activities_section.dart';
++import 'package:gymsystem/features/home/ui/widgets/sessions_bar.dart';
+ import 'package:intl/intl.dart' show DateFormat;
+ 
+ bool _sessionsExhausted(MemberShowCardModel m) =>
+@@ -145,82 +147,142 @@
+   });
+ }
+ 
+-_StatusStyle _styleOf(_SubStatus s) {
++/// حالة اشتراكات الأنشطة للعضو (بتأثر على رسالة التنبيه).
++enum _ActsState { unknown, none, usable, unusable }
++
++_ActsState _actsStateOf(MemberActivitiesState s) {
++  if (s.loading || s.loadError != null) return _ActsState.unknown;
++  if (s.items.isEmpty) return _ActsState.none;
++  return s.items.any(activityUsable) ? _ActsState.usable : _ActsState.unusable;
++}
++
++bool _gymAllowed(_SubStatus s) =>
++    s == _SubStatus.active || s == _SubStatus.expiring;
++
++/// لكل حالة (اشتراك الجيم × اشتراك الأنشطة) تنبيه خاص بيها.
++_StatusStyle _styleOf(_SubStatus s, _ActsState a) {
++  const actsOnlyColor = AppColors.statusFrozen;
++
++  // ── الجيم ساري: الدخول مسموح، والتنبيه بيذكر حالة الأنشطة ──
++  if (_gymAllowed(s)) {
++    final expiring = s == _SubStatus.expiring;
++    final base = expiring
++        ? 'يرجى تنبيه العضو بقرب انتهاء اشتراك الجيم'
++        : 'الاشتراك ساري ويمكن للعضو دخول الصالة';
++    final extra = switch (a) {
++      _ActsState.usable => '، وله حصص متاحة في الأنشطة',
++      _ActsState.unusable => '، (اشتراكات الأنشطة منتهية أو حصصها خلصت)',
++      _ => '',
++    };
++    return _StatusStyle(
++      color: expiring ? AppColors.onStatusExpiring : AppColors.onStatusActive,
++      bg: expiring ? AppColors.statusExpiringBg : AppColors.statusActiveBg,
++      border: expiring
++          ? AppColors.statusExpiringBorder
++          : AppColors.statusActiveBorder,
++      chipIcon: expiring
++          ? Icons.warning_amber_rounded
++          : Icons.check_circle_outline_rounded,
++      passIcon: Icons.meeting_room_rounded,
++      chipText: expiring
++          ? 'الاشتراك على وشك الانتهاء'
++          : (a == _ActsState.usable
++                ? 'اشتراك جيم نشط + أنشطة'
++                : 'اشتراك نشط وصالح'),
++      passTitle: expiring
++          ? 'الدخول مسموح مع تنبيه بالتجديد'
++          : 'تصريح دخول فوري مسموح به',
++      passMessage: '$base$extra',
++      passTag: expiring ? 'PASS:\nEXPIRING' : 'PASS:\nVALID',
++    );
++  }
++
++  // ── الجيم مش ساري: سبب المنع حسب الحالة ──
++  final String gymReason;
++  final String chip;
++  final IconData chipIcon;
+   switch (s) {
+-    case _SubStatus.active:
+-      return const _StatusStyle(
+-        color: AppColors.onStatusActive,
+-        bg: AppColors.statusActiveBg,
+-        border: AppColors.statusActiveBorder,
+-        chipIcon: Icons.check_circle_outline_rounded,
+-        passIcon: Icons.meeting_room_rounded,
+-        chipText: 'اشتراك نشط وصالح',
+-        passTitle: 'تصريح دخول فوري مسموح به',
+-        passMessage: 'الاشتراك ساري ويمكن للعضو دخول الصالة',
+-        passTag: 'PASS:\nVALID',
+-      );
+     case _SubStatus.noSessions:
+-      return _StatusStyle(
+-        color: AppColors.statusExpired,
+-        bg: AppColors.statusExpired.withValues(alpha: 0.12),
+-        border: AppColors.statusExpired.withValues(alpha: 0.35),
+-        chipIcon: Icons.block_rounded,
+-        passIcon: Icons.no_meeting_room_rounded,
+-        chipText: 'نفدت الحصص',
+-        passTitle: 'الدخول غير مسموح',
+-        passMessage: 'تم نفاد الحصص المتاحة، يجب تجديد الاشتراك',
+-        passTag: 'PASS:\nDENIED',
+-      );
+-    case _SubStatus.expiring:
+-      return const _StatusStyle(
+-        color: AppColors.onStatusExpiring,
+-        bg: AppColors.statusExpiringBg,
+-        border: AppColors.statusExpiringBorder,
+-        chipIcon: Icons.warning_amber_rounded,
+-        passIcon: Icons.meeting_room_rounded,
+-        chipText: 'الاشتراك على وشك الانتهاء',
+-        passTitle: 'الدخول مسموح مع تنبيه بالتجديد',
+-        passMessage: 'يرجى تنبيه العضو بقرب انتهاء الاشتراك',
+-        passTag: 'PASS:\nEXPIRING',
+-      );
++      gymReason = 'حصص الجيم خلصت';
++      chip = 'نفدت الحصص';
++      chipIcon = Icons.block_rounded;
+     case _SubStatus.expired:
+-      return _StatusStyle(
+-        color: AppColors.statusExpired,
+-        bg: AppColors.statusExpired.withValues(alpha: 0.12),
+-        border: AppColors.statusExpired.withValues(alpha: 0.35),
+-        chipIcon: Icons.cancel_outlined,
+-        passIcon: Icons.no_meeting_room_rounded,
+-        chipText: 'الاشتراك منتهي',
+-        passTitle: 'الدخول غير مسموح',
+-        passMessage: 'يجب تجديد الاشتراك قبل دخول الصالة',
+-        passTag: 'PASS:\nDENIED',
+-      );
+-    case _SubStatus.none:
+-      return _StatusStyle(
+-        color: AppColors.statusExpired,
+-        bg: AppColors.statusExpired.withValues(alpha: 0.12),
+-        border: AppColors.statusExpired.withValues(alpha: 0.35),
+-        chipIcon: Icons.block_rounded,
+-        passIcon: Icons.no_meeting_room_rounded,
+-        chipText: 'لا يوجد اشتراك',
+-        passTitle: 'الدخول غير مسموح',
+-        passMessage: 'العضو مسجل لكن ليس لديه اشتراك فعّال',
+-        passTag: 'PASS:\nDENIED',
+-      );
++      gymReason = 'اشتراك الجيم منتهي';
++      chip = 'الاشتراك منتهي';
++      chipIcon = Icons.cancel_outlined;
++    default:
++      gymReason = 'العضو ليس لديه اشتراك جيم';
++      chip = 'لا يوجد اشتراك';
++      chipIcon = Icons.block_rounded;
++  }
++
++  // مشترك في أنشطة (ساري) بدون جيم: ممنوع من الجيم ومسموح له بالأنشطة.
++  if (a == _ActsState.usable) {
++    return _StatusStyle(
++      color: actsOnlyColor,
++      bg: AppColors.statusFrozenBg,
++      border: AppColors.statusFrozenBorder,
++      chipIcon: Icons.sports_gymnastics_rounded,
++      passIcon: Icons.no_meeting_room_rounded,
++      chipText: s == _SubStatus.none ? 'أنشطة فقط (بدون جيم)' : '$chip • أنشطة سارية',
++      passTitle: 'دخول الجيم غير مسموح',
++      passMessage:
++          '$gymReason، والعضو مشترك في أنشطة فقط. يمكن خصم حصة من النشاط من قسم الأنشطة',
++      passTag: 'GYM:\nDENIED',
++    );
+   }
++
++  final actsNote = a == _ActsState.unusable
++      ? '، واشتراكات الأنشطة منتهية أو حصصها خلصت'
++      : '';
++  final String message = switch (s) {
++    _SubStatus.noSessions => 'تم نفاد الحصص المتاحة، يجب تجديد الاشتراك',
++    _SubStatus.expired => 'يجب تجديد الاشتراك قبل دخول الصالة',
++    _ => 'العضو مسجل لكن ليس لديه اشتراك فعّال',
++  };
++  return _StatusStyle(
++    color: AppColors.statusExpired,
++    bg: AppColors.statusExpired.withValues(alpha: 0.12),
++    border: AppColors.statusExpired.withValues(alpha: 0.35),
++    chipIcon: chipIcon,
++    passIcon: Icons.no_meeting_room_rounded,
++    chipText: chip,
++    passTitle: 'الدخول غير مسموح',
++    passMessage: actsNote.isEmpty ? message : '$gymReason$actsNote',
++    passTag: 'PASS:\nDENIED',
++  );
+ }
+ 
+ // ───────────────────────────── Card ─────────────────────────────
+ 
++/// بيوفّر أنشطة العضو لكل البطاقة، عشان التنبيهات تتحسب من اشتراك الجيم
++/// واشتراك الأنشطة مع بعض.
+ class _MemberCardContent extends StatelessWidget {
+   final MemberShowCardModel member;
+   const _MemberCardContent({required this.member});
+ 
+   @override
+   Widget build(BuildContext context) {
++    return MemberActivitiesScope(
++      memberCode: member.code,
++      child: BlocBuilder<MemberActivitiesCubit, MemberActivitiesState>(
++        builder: (context, acts) =>
++            _MemberCardBody(member: member, acts: _actsStateOf(acts)),
++      ),
++    );
++  }
++}
++
++class _MemberCardBody extends StatelessWidget {
++  final MemberShowCardModel member;
++  final _ActsState acts;
++  const _MemberCardBody({required this.member, required this.acts});
++
++  @override
++  Widget build(BuildContext context) {
+     final isMobile = context.isMobile;
+     final status = _statusOf(member);
+-    final style = _styleOf(status);
++    final style = _styleOf(status, acts);
+ 
+     return ClipRRect(
+       borderRadius: BorderRadius.circular(16),
+@@ -263,7 +325,7 @@
+                   verticalSpace(16),
+                   _PassBanner(style: style),
+                   verticalSpace(16),
+-                  _Actions(member: member),
++                  _Actions(member: member, status: status, acts: acts),
+                 ],
+               ),
+             ),
+@@ -406,7 +468,7 @@
+         ],
+         // اشتراكات الأنشطة + خصم حصة منها (أونلاين وأوفلاين).
+         verticalSpace(10),
+-        MemberActivitiesSection(memberCode: member.code),
++        const MemberActivitiesSection(),
+         verticalSpace(14),
+         Wrap(
+           spacing: 22,
+@@ -662,7 +724,13 @@
+ 
+ class _Actions extends StatelessWidget {
+   final MemberShowCardModel member;
+-  const _Actions({required this.member});
++  final _SubStatus status;
++  final _ActsState acts;
++  const _Actions({
++    required this.member,
++    required this.status,
++    required this.acts,
++  });
+ 
+   void _logedin(BuildContext context) {
+     context.read<ReceptionCubit>().memberLogedin();
+@@ -674,10 +742,9 @@
+     final isLoggingIn =
+         context.watch<ReceptionCubit>().state.memberLogedinStatus ==
+         ReceptionStatus.loading;
+-    final exhausted = _sessionsExhausted(member);
+-
+-    final Widget checkIn = exhausted
+-        ? const _NoSessionsNotice()
++    // دخول الجيم مسموح بس لو اشتراك الجيم ساري وحصصه ما خلصتش.
++    final Widget checkIn = !_gymAllowed(status)
++        ? _NoSessionsNotice(text: _blockedText(status, acts))
+         : _ActionButton(
+             label: isLoggingIn ? 'جاري تسجيل الدخول...' : 'تسجيل دخول العضو',
+             icon: Icons.check_circle_outline_rounded,
+@@ -724,8 +791,21 @@
+   }
+ }
+ 
++String _blockedText(_SubStatus s, _ActsState a) {
++  final tail = a == _ActsState.usable ? ' (الأنشطة متاحة من قسم الأنشطة)' : '';
++  switch (s) {
++    case _SubStatus.noSessions:
++      return 'ممنوع تسجيل الدخول، تم نفاد الحصص المتاحة$tail';
++    case _SubStatus.expired:
++      return 'ممنوع تسجيل الدخول، اشتراك الجيم منتهي$tail';
++    default:
++      return 'ممنوع تسجيل الدخول، لا يوجد اشتراك جيم$tail';
++  }
++}
++
+ class _NoSessionsNotice extends StatelessWidget {
+-  const _NoSessionsNotice();
++  final String text;
++  const _NoSessionsNotice({required this.text});
+ 
+   @override
+   Widget build(BuildContext context) {
+@@ -750,7 +830,7 @@
+           horizontalSpace(8),
+           Flexible(
+             child: Text(
+-              'ممنوع تسجيل الدخول، تم نفاد الحصص المتاحة',
++              text,
+               textAlign: TextAlign.center,
+               style: AppTextStyle.labelMedium.copyWith(
+                 color: AppColors.statusExpired,
+@@ -835,8 +915,6 @@
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final used = (total - remaining).clamp(0, total);
+-    final ratio = (remaining / total).clamp(0.0, 1.0);
+     final low = remaining <= 2;
+     final color = remaining == 0
+         ? AppColors.statusExpired
+@@ -859,7 +937,7 @@
+             children: [
+               Icon(Icons.fitness_center_rounded, size: 16, color: color),
+               horizontalSpace(8),
+-              Text('الحصص', style: AppTextStyle.caption),
++              Text('حصص الجيم', style: AppTextStyle.caption),
+               const Spacer(),
+               Text(
+                 '$remaining / $total',
+@@ -869,20 +947,7 @@
+             ],
+           ),
+           verticalSpace(8),
+-          ClipRRect(
+-            borderRadius: BorderRadius.circular(999),
+-            child: LinearProgressIndicator(
+-              value: ratio,
+-              minHeight: 8,
+-              color: AppColors.secondary,
+-              backgroundColor: AppColors.strokeDefault,
+-            ),
+-          ),
+-          verticalSpace(6),
+-          Text(
+-            'المستخدم: $used • المتبقي: $remaining',
+-            style: AppTextStyle.caption,
+-          ),
++          SessionsBar(remaining: remaining, total: total),
+         ],
+       ),
+     );
+--- a/lib/features/home/ui/widgets/member_activities_section.dart
++++ b/lib/features/home/ui/widgets/member_activities_section.dart
+@@ -8,12 +8,17 @@
+ import 'package:gymsystem/features/activities/data/models/member_activity_logedin_model.dart';
+ import 'package:gymsystem/features/activities/data/repos/activities_repo.dart';
+ import 'package:gymsystem/features/home/logic/member_activities_cubit.dart';
++import 'package:gymsystem/features/home/ui/widgets/sessions_bar.dart';
+ 
+-/// اشتراكات العضو في الأنشطة (حصص تدريبية) جوه بطاقة الاستقبال،
+-/// مع زر "خصم حصة" لكل نشاط. بيشتغل أوفلاين من بيانات الجهاز.
+-class MemberActivitiesSection extends StatelessWidget {
++/// بيوفّر الـ cubit بتاع أنشطة العضو لكل البطاقة (الحالة العامة + قسم الأنشطة).
++class MemberActivitiesScope extends StatelessWidget {
+   final String memberCode;
+-  const MemberActivitiesSection({super.key, required this.memberCode});
++  final Widget child;
++  const MemberActivitiesScope({
++    super.key,
++    required this.memberCode,
++    required this.child,
++  });
+ 
+   @override
+   Widget build(BuildContext context) {
+@@ -21,11 +26,26 @@
+       // مفتاح بالكود: لما العضو يتغير الـ cubit يتعمل من جديد.
+       key: ValueKey('member-acts-$memberCode'),
+       create: (_) => MemberActivitiesCubit(getIt<ActivitiesRepo>(), memberCode),
+-      child: const _Body(),
++      child: child,
+     );
+   }
+ }
+ 
++/// اشتراكات العضو في الأنشطة (حصص تدريبية) جوه بطاقة الاستقبال،
++/// مع زر "خصم حصة" لكل نشاط. بيشتغل أوفلاين من بيانات الجهاز.
++class MemberActivitiesSection extends StatelessWidget {
++  const MemberActivitiesSection({super.key});
++
++  @override
++  Widget build(BuildContext context) => const _Body();
++}
++
++/// النشاط ينفع يتخصم منه حصة؟ (مش منتهي وفيه حصص)
++bool activityUsable(MemberActivityLogedinModel a) =>
++    a.status.toLowerCase() != 'expired' &&
++    a.remainingDays >= 0 &&
++    (a.totalSessions <= 0 || a.remainingSessions > 0);
++
+ class _Body extends StatelessWidget {
+   const _Body();
+ 
+@@ -93,7 +113,7 @@
+       item.status.toLowerCase() == 'expired' || item.remainingDays < 0;
+   bool get _hasSessions =>
+       item.totalSessions <= 0 || item.remainingSessions > 0;
+-  bool get _canCheckin => !_expired && _hasSessions;
++  bool get _canCheckin => activityUsable(item);
+ 
+   Future<void> _checkin(BuildContext context) async {
+     final res = await context.read<MemberActivitiesCubit>().checkin(
+@@ -125,10 +145,10 @@
+       label = 'نشط';
+     }
+ 
++    final days = _expired ? 'منتهي' : 'متبقي ${item.remainingDays} يوم';
+     final sessions = item.totalSessions > 0
+         ? '${item.remainingSessions} / ${item.totalSessions} حصة'
+         : 'حصص مفتوحة';
+-    final days = _expired ? 'منتهي' : 'متبقي ${item.remainingDays} يوم';
+ 
+     return Container(
+       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+@@ -174,6 +194,13 @@
+                 ),
+                 verticalSpace(4),
+                 Text('$sessions  •  $days', style: AppTextStyle.caption),
++                if (item.totalSessions > 0) ...[
++                  verticalSpace(8),
++                  SessionsBar(
++                    remaining: item.remainingSessions,
++                    total: item.totalSessions,
++                  ),
++                ],
+               ],
+             ),
+           ),
+--- /dev/null
++++ b/lib/features/home/ui/widgets/sessions_bar.dart
+@@ -0,0 +1,74 @@
++import 'package:flutter/material.dart';
++import 'package:gymsystem/core/helper/spacer.dart';
++import 'package:gymsystem/core/theme/app_colors.dart';
++import 'package:gymsystem/core/theme/app_text_style.dart';
++
++/// شريط أفقي واحد مقسوم بلونين: الحصص المتبقية (أخضر) والحصص المستخدمة (أحمر).
++class SessionsBar extends StatelessWidget {
++  final int remaining;
++  final int total;
++
++  const SessionsBar({super.key, required this.remaining, required this.total});
++
++  static const Color remainingColor = AppColors.statusActive;
++  static const Color usedColor = AppColors.statusExpired;
++
++  @override
++  Widget build(BuildContext context) {
++    if (total <= 0) return const SizedBox.shrink();
++    final left = remaining.clamp(0, total);
++    final used = total - left;
++
++    Widget segment(Color c, int flex) =>
++        Expanded(flex: flex, child: ColoredBox(color: c));
++
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.start,
++      children: [
++        ClipRRect(
++          borderRadius: BorderRadius.circular(999),
++          child: SizedBox(
++            height: 10,
++            child: Row(
++              children: [
++                if (left > 0) segment(remainingColor, left),
++                if (used > 0) segment(usedColor, used),
++              ],
++            ),
++          ),
++        ),
++        verticalSpace(6),
++        Wrap(
++          spacing: 16,
++          runSpacing: 4,
++          children: [
++            _Legend(color: remainingColor, text: 'المتبقي: $left'),
++            _Legend(color: usedColor, text: 'المستخدم: $used'),
++          ],
++        ),
++      ],
++    );
++  }
++}
++
++class _Legend extends StatelessWidget {
++  final Color color;
++  final String text;
++  const _Legend({required this.color, required this.text});
++
++  @override
++  Widget build(BuildContext context) {
++    return Row(
++      mainAxisSize: MainAxisSize.min,
++      children: [
++        Container(
++          width: 10,
++          height: 10,
++          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
++        ),
++        horizontalSpace(6),
++        Text(text, style: AppTextStyle.caption),
++      ],
++    );
++  }
++}

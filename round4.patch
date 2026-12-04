@@ -1,0 +1,61 @@
+--- a/lib/features/home/data/repos/reception_repo.dart
++++ b/lib/features/home/data/repos/reception_repo.dart
+@@ -180,13 +180,39 @@
+       if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
+ 
+       await _store.enqueue(OpType.dailySession, {});
++
++      // نحدّث عدّاد زوار النهارده محلياً عشان الحصة الفردية تظهر على طول.
++      var fee = 0.0;
++      var count = 1;
++      final nowUtc = DateTime.now().toUtc();
++      try {
++        final cached = await _store.cachedLookup('dailyVisitors');
++        if (cached != null && cached.isNotEmpty) {
++          final last = DailyVisitirorModel.fromJson(cached.first);
++          fee = last.feePerVisitor;
++          final d = last.date?.toLocal();
++          final n = DateTime.now();
++          final sameDay =
++              d != null && d.year == n.year && d.month == n.month && d.day == n.day;
++          count = (sameDay ? (last.visitorCount ?? 0) : 0) + 1;
++        }
++        await _store.cacheLookup('dailyVisitors', [
++          DailyVisitirorModel(
++            date: nowUtc,
++            feePerVisitor: fee,
++            visitorCount: count,
++            totalRevenue: fee * count,
++          ).toJson(),
++        ]);
++      } catch (_) {}
++
+       return ApiResult.success(
+         SessionResponseModel(
+           id: -1,
+-          date: DateTime.now().toUtc(),
+-          feePerVisitor: 0,
+-          visitorCount: 0,
+-          totalRevenue: 0,
++          date: nowUtc,
++          feePerVisitor: fee,
++          visitorCount: count,
++          totalRevenue: fee * count,
+         ),
+       );
+     }
+--- a/lib/features/home/logic/reception_cubit.dart
++++ b/lib/features/home/logic/reception_cubit.dart
+@@ -406,8 +406,10 @@
+     if (isClosed) return;
+ 
+     result.when(
+-      success: (data) =>
+-          emit(state.copyWith(sessionsCheckInStatus: ReceptionStatus.success)),
++      success: (data) {
++        emit(state.copyWith(sessionsCheckInStatus: ReceptionStatus.success));
++        dailyVisitorsToday(); // نحدّث العدّاد/الإيراد (من الكاش لو أوفلاين)
++      },
+       failure: (error) => emit(
+         state.copyWith(
+           sessionsCheckInStatus: ReceptionStatus.failure,

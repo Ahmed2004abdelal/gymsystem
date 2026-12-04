@@ -1,0 +1,147 @@
+--- a/lib/core/offline/offline_store.dart
++++ b/lib/core/offline/offline_store.dart
+@@ -377,15 +377,28 @@
+ }
+ 
+ /// الأيام المتبقية والحالة في الكاش بتبقى قديمة (اتحسبت وقت التخزين).
+-/// هنا بنعيد حسابها من تاريخ الانتهاء على وقت دلوقتي، بنفس منطق الواجهة
+-/// (<= 0 منتهي، <= 7 على وشك الانتهاء).
++/// هنا بنعيد حسابها على وقت دلوقتي بنفس منطق السيرفر:
++/// - منتهي (Expired): الأيام خلصت، أو الحصص خلصت (إجمالي الحصص أكبر من صفر
++///   والمتبقي صفر) حتى لو التاريخ لسه ساري.
++/// - على وشك الانتهاء (EndingSoon): باقي 7 أيام أو أقل، أو السيرفر كان
++///   قايلها قبل كده (مثلاً حصة واحدة متبقية)، ومش بنشيلها من عندنا.
++/// - غير كده بنسيب الحالة زي ما السيرفر بعتها.
+ MemberShowCardModel withFreshStatus(MemberShowCardModel m) {
+   final end = m.subscriptionEndDate;
+   if (end == null) return m;
+   final hours = end.difference(DateTime.now().toUtc()).inHours;
+   final days = hours <= 0 ? 0 : (hours / 24).ceil();
+-  final status = days <= 0
+-      ? 'Expired'
+-      : (days <= 7 ? 'EndingSoon' : 'Active');
++  final total = m.totalSessions ?? 0;
++  final left = m.remainingSessions;
++  final sessionsDone = total > 0 && left != null && left <= 0;
++
++  String? status = m.subscriptionStatus;
++  if (days <= 0 || sessionsDone) {
++    status = 'Expired';
++  } else if (days <= 7 || status == 'EndingSoon') {
++    status = 'EndingSoon';
++  } else {
++    status = status == null || status == 'Expired' ? 'Active' : status;
++  }
+   return m.copyWith(remainingDays: days, subscriptionStatus: status);
+ }
+--- a/lib/core/offline/offline_renewal.dart
++++ b/lib/core/offline/offline_renewal.dart
+@@ -63,6 +63,7 @@
+         subscriptionEndDate: now.add(Duration(days: pkg.durationDays)),
+         totalSessions: pkg.maxSessions,
+         remainingSessions: pkg.maxSessions,
++        subscriptionStatus: 'Active',
+         trainerName: trainerName,
+       ),
+     ),
+--- a/lib/features/home/data/repos/reception_repo.dart
++++ b/lib/features/home/data/repos/reception_repo.dart
+@@ -1,6 +1,9 @@
++import 'dart:async';
++
+ import 'package:gymsystem/core/networking/api_error_handler.dart';
+ import 'package:gymsystem/core/networking/api_result.dart';
+ import 'package:gymsystem/core/networking/api_service.dart';
++import 'package:gymsystem/core/offline/member_cache_refresh.dart';
+ import 'package:gymsystem/core/offline/offline_helper.dart';
+ import 'package:gymsystem/core/offline/offline_renewal.dart';
+ import 'package:gymsystem/core/offline/offline_store.dart';
+@@ -92,6 +95,10 @@
+       final response = await _apiService.memberLogedin(
+         MemberLogedinRequestModel(memberCode: memberCode),
+       );
++      // الحصة اتسجلت: نحدّث نسخة العضو على الجهاز (حصص/حالة) للاستخدام أوفلاين.
++      unawaited(
++        refreshMemberCache(_apiService, memberCode, attendanceDone: true),
++      );
+       return ApiResult.success(response);
+     } catch (error) {
+       final handler = ErrorHandler.handle(error);
+@@ -192,6 +199,7 @@
+       final response = await _apiService.renewSubscription(
+         MemberRenewSubModel(memberId: memberId),
+       );
++      unawaited(refreshMemberCache(_apiService, response.memberCode));
+       return ApiResult.success(response);
+     } catch (error) {
+       final handler = ErrorHandler.handle(error);
+--- a/lib/features/register screen/data/repos/register_repo.dart
++++ b/lib/features/register screen/data/repos/register_repo.dart
+@@ -59,10 +59,13 @@
+ //   }
+ // }
+ 
++import 'dart:async';
++
+ import 'package:flutter/material.dart';
+ import 'package:gymsystem/core/networking/api_error_handler.dart';
+ import 'package:gymsystem/core/networking/api_result.dart';
+ import 'package:gymsystem/core/networking/api_service.dart';
++import 'package:gymsystem/core/offline/member_cache_refresh.dart';
+ import 'package:gymsystem/core/offline/offline_helper.dart';
+ import 'package:gymsystem/core/offline/offline_renewal.dart';
+ import 'package:gymsystem/core/offline/offline_store.dart';
+@@ -194,6 +197,7 @@
+         final response = await _apiService.createNewSubscription(
+           gymSubscriptionModel,
+         );
++        unawaited(refreshMemberCache(_apiService, response.memberCode));
+         return ApiResult.success(response);
+       } catch (error) {
+         final handler = ErrorHandler.handle(error);
+@@ -274,6 +278,8 @@
+   ) async {
+     try {
+       final response = await _apiService.createNewMember(createMemberModel);
++      // عضو جديد اتسجل أونلاين: نخزّنه على الجهاز عشان يتمسح أوفلاين بعد كده.
++      unawaited(refreshMemberCache(_apiService, response.code));
+       return ApiResult.success(response);
+     } catch (error) {
+       final handler = ErrorHandler.handle(error);
+--- /dev/null
++++ b/lib/core/offline/member_cache_refresh.dart
+@@ -0,0 +1,34 @@
++import 'package:flutter/foundation.dart';
++import 'package:gymsystem/core/networking/api_service.dart';
++import 'package:gymsystem/core/offline/offline_store.dart';
++
++/// بعد أي عملية نجحت أونلاين (حصة، تجديد، اشتراك) بنحدّث نسخة العضو المحفوظة
++/// على الجهاز من السيرفر، عشان لو النت قطع بعدها يلاقي الحصص والحالة الصح
++/// (مش الأرقام اللي كانت وقت أول مسح).
++///
++/// لو التحديث فشل (النت قطع بعد العملية على طول) وكانت العملية حصة،
++/// بنخصم حصة واحدة محلياً كحل مؤقت، والسحب الدوري بيصحّح الرقم بعدين.
++Future<void> refreshMemberCache(
++  ApiService api,
++  String memberCode, {
++  bool attendanceDone = false,
++}) async {
++  final store = OfflineStore.instance;
++  try {
++    final card = await api.memberShowCard(memberCode);
++    await store.cacheMember(card);
++  } catch (e) {
++    debugPrint('refreshMemberCache($memberCode) failed: $e');
++    if (!attendanceDone) return;
++    final cached = await store.cachedMember(memberCode);
++    final left = cached?.remainingSessions;
++    if (cached != null && left != null && left > 0) {
++      await store.cacheMember(
++        cached.copyWith(
++          remainingSessions: left - 1,
++          lastAttendanceTime: DateTime.now().toUtc(),
++        ),
++      );
++    }
++  }
++}

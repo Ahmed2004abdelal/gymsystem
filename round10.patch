@@ -1,0 +1,61 @@
+--- a/lib/side_bar_menu.dart
++++ b/lib/side_bar_menu.dart
+@@ -2,6 +2,7 @@
+ import 'package:flutter/material.dart';
+ import 'package:flutter_bloc/flutter_bloc.dart';
+ import 'package:gymsystem/core/di/dependency_injection.dart';
++import 'package:gymsystem/core/helper/active_tab.dart';
+ import 'package:gymsystem/core/helper/extensions.dart';
+ import 'package:gymsystem/core/helper/shared_pref_helper.dart';
+ import 'package:gymsystem/core/routing/routes.dart';
+@@ -39,9 +40,11 @@
+   @override
+   void initState() {
+     super.initState();
++    activeTab.value = _index;
+     _controller.addListener(() {
+       final i = _controller.currentIndex;
+       if (i != _index) {
++        activeTab.value = i;
+         setState(() {
+           _index = i;
+           _visited.add(i);
+@@ -60,6 +63,7 @@
+   /// الـ Side Menu يفضل متزامن لو الشاشة اتكبّرت).
+   void _selectPage(int i) {
+     if (i == _index) return;
++    activeTab.value = i;
+     setState(() {
+       _index = i;
+       _visited.add(i);
+--- a/lib/features/home/ui/widgets/scanner_card.dart
++++ b/lib/features/home/ui/widgets/scanner_card.dart
+@@ -2,6 +2,7 @@
+ import 'package:flutter/services.dart';
+ import 'package:flutter_bloc/flutter_bloc.dart';
+ import 'package:flutter_spinkit/flutter_spinkit.dart';
++import 'package:gymsystem/core/helper/active_tab.dart';
+ import 'package:gymsystem/core/helper/responsive.dart';
+ import 'package:gymsystem/core/helper/spacer.dart';
+ import 'package:gymsystem/core/theme/app_colors.dart';
+@@ -126,7 +127,9 @@
+   bool _onKey(KeyEvent event) {
+     if (!mounted) return false;
+     if (event is KeyUpEvent) return false;
+-    // الشاشة لازم تكون ظاهرة وفوقها مفيش شاشة/حوار تاني.
++    // الاستقبال لازم يكون هو التبويب الظاهر، وفوقه مفيش شاشة/حوار تاني.
++    // (باقي الصفحات بتفضل متحمّلة في الخلفية، فالكتابة فيها ما تروحش هنا.)
++    if (activeTab.value != receptionTab) return false;
+     if (!TickerMode.of(context)) return false;
+     if (ModalRoute.of(context)?.isCurrent == false) return false;
+     // لو المستخدم بيكتب في حقل تاني، منتدخلش.
+--- /dev/null
++++ b/lib/core/helper/active_tab.dart
+@@ -0,0 +1,7 @@
++import 'package:flutter/foundation.dart';
++
++/// رقم التبويب الظاهر حالياً في القائمة الجانبية (0 = الاستقبال).
++/// الصفحات كلها بتفضل متحمّلة في الذاكرة، فبنستخدمه نعرف الاستقبال ظاهر ولا لأ.
++final ValueNotifier<int> activeTab = ValueNotifier<int>(0);
++
++const int receptionTab = 0;

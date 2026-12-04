@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_spinkit/flutter_spinkit.dart';
+import 'package:gymsystem/core/helper/active_tab.dart';
 import 'package:gymsystem/core/helper/responsive.dart';
 import 'package:gymsystem/core/helper/spacer.dart';
 import 'package:gymsystem/core/theme/app_colors.dart';
@@ -105,8 +107,79 @@ class _ScanFieldState extends State<_ScanField> {
   final _ctrl = TextEditingController();
   final _focus = FocusNode();
 
+  /// آخر حرف التقطناه بنفسنا (بنكمّل نلتقط لفترة قصيرة بعدها عشان
+  /// الباركود السريع ما يضيعش منه حروف لحد ما الحقل يجهز يستقبل الكتابة).
+  DateTime? _lastCapture;
+  static const _grace = Duration(milliseconds: 400);
+
+  @override
+  void initState() {
+    super.initState();
+    HardwareKeyboard.instance.addHandler(_onKey);
+  }
+
+  bool get _inGrace =>
+      _lastCapture != null &&
+      DateTime.now().difference(_lastCapture!) < _grace;
+
+  /// أي كتابة من الكيبورد (أو قارئ الباركود) بتروح لحقل البحث على طول
+  /// من غير ما نضغط عليه بالماوس.
+  bool _onKey(KeyEvent event) {
+    if (!mounted) return false;
+    if (event is KeyUpEvent) return false;
+    // الاستقبال لازم يكون هو التبويب الظاهر، وفوقه مفيش شاشة/حوار تاني.
+    // (باقي الصفحات بتفضل متحمّلة في الخلفية، فالكتابة فيها ما تروحش هنا.)
+    if (activeTab.value != receptionTab) return false;
+    if (!TickerMode.of(context)) return false;
+    if (ModalRoute.of(context)?.isCurrent == false) return false;
+    // لو المستخدم بيكتب في حقل تاني، منتدخلش.
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary != null &&
+        primary != _focus &&
+        primary.context?.widget is EditableText) {
+      return false;
+    }
+    if (context.read<ReceptionCubit>().state.memberCheckinStatus ==
+        ReceptionStatus.loading) {
+      return false;
+    }
+
+    final hk = HardwareKeyboard.instance;
+    if (hk.isControlPressed || hk.isAltPressed || hk.isMetaPressed) {
+      return false;
+    }
+
+    // لو الحقل فيه تركيز فعلاً وبيستقبل الكتابة بنفسه، منتدخلش.
+    if (_focus.hasFocus && !_inGrace) return false;
+
+    final key = event.logicalKey;
+    final isEnter =
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter;
+    if (isEnter) {
+      if (_ctrl.text.trim().isEmpty) return false;
+      _submit();
+      return true;
+    }
+
+    final ch = event.character;
+    if (ch == null || ch.isEmpty) return false;
+    final unit = ch.codeUnitAt(0);
+    if (unit < 32 || unit == 127) return false;
+
+    if (!_focus.hasFocus) _focus.requestFocus();
+    _lastCapture = DateTime.now();
+    final text = _ctrl.text + ch;
+    _ctrl.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    return true;
+  }
+
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_onKey);
     _ctrl.dispose();
     _focus.dispose();
     super.dispose();

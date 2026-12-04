@@ -1,0 +1,171 @@
+--- a/lib/features/home/ui/widgets/scanner_card.dart
++++ b/lib/features/home/ui/widgets/scanner_card.dart
+@@ -1,4 +1,5 @@
+ import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
+ import 'package:flutter_bloc/flutter_bloc.dart';
+ import 'package:flutter_spinkit/flutter_spinkit.dart';
+ import 'package:gymsystem/core/helper/responsive.dart';
+@@ -105,8 +106,77 @@
+   final _ctrl = TextEditingController();
+   final _focus = FocusNode();
+ 
++  /// آخر حرف التقطناه بنفسنا (بنكمّل نلتقط لفترة قصيرة بعدها عشان
++  /// الباركود السريع ما يضيعش منه حروف لحد ما الحقل يجهز يستقبل الكتابة).
++  DateTime? _lastCapture;
++  static const _grace = Duration(milliseconds: 400);
++
++  @override
++  void initState() {
++    super.initState();
++    HardwareKeyboard.instance.addHandler(_onKey);
++  }
++
++  bool get _inGrace =>
++      _lastCapture != null &&
++      DateTime.now().difference(_lastCapture!) < _grace;
++
++  /// أي كتابة من الكيبورد (أو قارئ الباركود) بتروح لحقل البحث على طول
++  /// من غير ما نضغط عليه بالماوس.
++  bool _onKey(KeyEvent event) {
++    if (!mounted) return false;
++    if (event is KeyUpEvent) return false;
++    // الشاشة لازم تكون ظاهرة وفوقها مفيش شاشة/حوار تاني.
++    if (!TickerMode.of(context)) return false;
++    if (ModalRoute.of(context)?.isCurrent == false) return false;
++    // لو المستخدم بيكتب في حقل تاني، منتدخلش.
++    final primary = FocusManager.instance.primaryFocus;
++    if (primary != null &&
++        primary != _focus &&
++        primary.context?.widget is EditableText) {
++      return false;
++    }
++    if (context.read<ReceptionCubit>().state.memberCheckinStatus ==
++        ReceptionStatus.loading) {
++      return false;
++    }
++
++    final hk = HardwareKeyboard.instance;
++    if (hk.isControlPressed || hk.isAltPressed || hk.isMetaPressed) {
++      return false;
++    }
++
++    // لو الحقل فيه تركيز فعلاً وبيستقبل الكتابة بنفسه، منتدخلش.
++    if (_focus.hasFocus && !_inGrace) return false;
++
++    final key = event.logicalKey;
++    final isEnter =
++        key == LogicalKeyboardKey.enter ||
++        key == LogicalKeyboardKey.numpadEnter;
++    if (isEnter) {
++      if (_ctrl.text.trim().isEmpty) return false;
++      _submit();
++      return true;
++    }
++
++    final ch = event.character;
++    if (ch == null || ch.isEmpty) return false;
++    final unit = ch.codeUnitAt(0);
++    if (unit < 32 || unit == 127) return false;
++
++    if (!_focus.hasFocus) _focus.requestFocus();
++    _lastCapture = DateTime.now();
++    final text = _ctrl.text + ch;
++    _ctrl.value = TextEditingValue(
++      text: text,
++      selection: TextSelection.collapsed(offset: text.length),
++    );
++    return true;
++  }
++
+   @override
+   void dispose() {
++    HardwareKeyboard.instance.removeHandler(_onKey);
+     _ctrl.dispose();
+     _focus.dispose();
+     super.dispose();
+--- a/lib/core/offline/offline_activities.dart
++++ b/lib/core/offline/offline_activities.dart
+@@ -1,3 +1,5 @@
++import 'dart:async';
++
+ import 'package:gymsystem/core/offline/offline_store.dart';
+ import 'package:gymsystem/core/offline/pending_op.dart';
+ import 'package:gymsystem/features/activities/data/models/member_activity_logedin_model.dart';
+@@ -12,6 +14,22 @@
+ 
+   static final OfflineStore _store = OfflineStore.instance;
+ 
++  /// طابور بيخلّي التعديلات (قراءة ثم كتابة) تتنفّذ واحدة ورا التانية،
++  /// عشان اشتراكين بيتسجلوا في نفس اللحظة ما يمسحوش بعض.
++  static Future<void> _tail = Future<void>.value();
++
++  static Future<T> _serial<T>(Future<T> Function() job) {
++    final done = Completer<T>();
++    _tail = _tail.then((_) async {
++      try {
++        done.complete(await job());
++      } catch (e, st) {
++        done.completeError(e, st);
++      }
++    });
++    return done.future;
++  }
++
+   static const keyPrefix = 'macts:';
+   static String _key(String code) => '$keyPrefix${code.trim().toLowerCase()}';
+ 
+@@ -70,7 +88,12 @@
+   static Future<void> applySubscription({
+     required int memberId,
+     required ActivitiesModel activity,
+-  }) async {
++  }) => _serial(() => _applySubscription(memberId, activity));
++
++  static Future<void> _applySubscription(
++    int memberId,
++    ActivitiesModel activity,
++  ) async {
+     final member = await _store.cachedMemberById(memberId);
+     if (member == null) return;
+     final list = await load(member.code) ?? <MemberActivityLogedinModel>[];
+@@ -88,12 +111,15 @@
+       ...list.where((e) => e.activityId != activity.id),
+       entry,
+     ]);
+-    final names = <String>{...?member.activityNames, activity.name}.toList();
+-    await _store.cacheMember(member.copyWith(activityNames: names));
++    // ملاحظة: ما بنعدّلش بطاقة العضو هنا. ده كان بيمسح اشتراك الجيم لو اتسجل
++    // في نفس اللحظة (كتابة قديمة فوق الجديدة). الأنشطة بتتعرض من الـ cache بتاعها.
+   }
+ 
+   /// حضور نشاط اتسجل أوفلاين: نخصم حصة محلياً.
+-  static Future<void> applyCheckin(String code, int activityId) async {
++  static Future<void> applyCheckin(String code, int activityId) =>
++      _serial(() => _applyCheckin(code, activityId));
++
++  static Future<void> _applyCheckin(String code, int activityId) async {
+     final list = await load(code);
+     if (list == null) return;
+     await save(code, [
+--- a/lib/features/home/ui/widgets/member_card.dart
++++ b/lib/features/home/ui/widgets/member_card.dart
+@@ -426,15 +426,15 @@
+           return Row(
+             crossAxisAlignment: CrossAxisAlignment.start,
+             children: [
+-              Expanded(child: gym),
+-              horizontalSpace(12),
+               const Expanded(child: acts),
++              horizontalSpace(12),
++              Expanded(child: gym),
+             ],
+           );
+         }
+         return Column(
+           crossAxisAlignment: CrossAxisAlignment.stretch,
+-          children: [gym, verticalSpace(12), acts],
++          children: [acts, verticalSpace(12), gym],
+         );
+       },
+     );

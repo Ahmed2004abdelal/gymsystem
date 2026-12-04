@@ -1,0 +1,11 @@
+diff --git a/lib/core/routing/app_navigator.dart b/lib/core/routing/app_navigator.dart
+new file mode 100644
+index 0000000..4859031
+--- /dev/null
++++ b/lib/core/routing/app_navigator.dart
+@@ -0,0 +1,5 @@
++import 'package:flutter/material.dart';
++
++/// مفتاح الـ Navigator العام: بنستخدمه نرجّع المستخدم لشاشة الدخول
++/// من أي مكان (مثلاً لما جلسته تنتهي).
++final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();

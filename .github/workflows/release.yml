@@ -82,4 +82,4 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           files: dist/*
-          generate_release_notes: trueذ
+          generate_release_notes: true

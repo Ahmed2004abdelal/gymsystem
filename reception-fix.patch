@@ -1,0 +1,51 @@
+--- a/lib/features/home/data/repos/reception_repo.dart
++++ b/lib/features/home/data/repos/reception_repo.dart
+@@ -34,14 +34,25 @@
+       if (!isOfflineFailure(handler)) return ApiResult.failure(handler);
+ 
+       // أوفلاين: لو العضو في الكاش نكمّل عادي.
+-      // لو مش موجود مننفعش نقول "exists: false" لأن الشاشة هتفتح تسجيل عضو جديد
+-      // بالغلط، فبنرجّع خطأ واضح.
+       final cached = await _store.cachedMember(memberCode);
+       if (cached == null) {
++        // الكاش اتحمّل قبل كده (فيه أعضاء): يبقى الكود ده مش متسجل فعلاً،
++        // فنفتح شاشة تسجيل عضو جديد زي ما بيحصل أونلاين.
++        if (_store.membersCount.value > 0) {
++          return ApiResult.success(
++            MemberCheckintModel(
++              exists: false,
++              memberCode: memberCode,
++              message: 'كود غير مسجل (وضع أوفلاين)',
++            ),
++          );
++        }
++        // الكاش فاضي: ما نقدرش نعرف هل العضو موجود ولا لأ، فمنفتحش تسجيل
++        // بالغلط (ممكن يكون عضو قديم والجهاز لسه ما سحبش بياناته).
+         return ApiResult.failure(
+           offlineError(
+-            'مفيش اتصال بالإنترنت، والعضو ده مش متخزن على الجهاز. '
+-            'اكتب كوده وسجّله بعد رجوع النت.',
++            'مفيش اتصال بالإنترنت، وبيانات المشتركين لسه ما اتحمّلتش على الجهاز. '
++            'افتح التطبيق بنت مرة عشان تتحمّل.',
+           ),
+         );
+       }
+@@ -98,6 +109,18 @@
+           ),
+         );
+       }
++
++      // حصص خلصت حسب آخر بيانات محفوظة (وبعد خصم اللي اتسجل أوفلاين).
++      // الباقات المفتوحة (totalSessions صفر أو فاضي) مش بتتأثر.
++      final left = cached?.remainingSessions;
++      final total = cached?.totalSessions;
++      if (left != null && left <= 0 && total != null && total > 0) {
++        return ApiResult.failure(
++          offlineError(
++            'حصص العضو خلصت (حسب آخر بيانات محفوظة). جدّد الاشتراك أولاً.',
++          ),
++        );
++      }
+ 
+       final now = DateTime.now().toUtc();
+       await _store.enqueue(OpType.memberCheckin, {

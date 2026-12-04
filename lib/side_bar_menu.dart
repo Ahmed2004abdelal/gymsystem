@@ -2,6 +2,7 @@ import 'package:easy_sidemenu/easy_sidemenu.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:gymsystem/core/di/dependency_injection.dart';
+import 'package:gymsystem/core/helper/active_tab.dart';
 import 'package:gymsystem/core/helper/extensions.dart';
 import 'package:gymsystem/core/helper/shared_pref_helper.dart';
 import 'package:gymsystem/core/routing/routes.dart';
@@ -39,9 +40,11 @@ class _SideBarMenuState extends State<SideBarMenu> {
   @override
   void initState() {
     super.initState();
+    activeTab.value = _index;
     _controller.addListener(() {
       final i = _controller.currentIndex;
       if (i != _index) {
+        activeTab.value = i;
         setState(() {
           _index = i;
           _visited.add(i);
@@ -60,6 +63,7 @@ class _SideBarMenuState extends State<SideBarMenu> {
   /// الـ Side Menu يفضل متزامن لو الشاشة اتكبّرت).
   void _selectPage(int i) {
     if (i == _index) return;
+    activeTab.value = i;
     setState(() {
       _index = i;
       _visited.add(i);

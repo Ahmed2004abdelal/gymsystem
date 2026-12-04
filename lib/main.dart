@@ -3,7 +3,12 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:gymsystem/core/di/dependency_injection.dart';
 import 'package:gymsystem/core/helper/constants.dart';
+import 'package:gymsystem/core/offline/sync_banner.dart';
+import 'package:gymsystem/core/offline/sync_service.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart'
+    show sqfliteFfiInit, databaseFactory, databaseFactoryFfi;
 import 'package:gymsystem/core/helper/shared_pref_helper.dart';
+import 'package:gymsystem/core/networking/dio_factory.dart';
 import 'package:gymsystem/core/routing/app_routing.dart';
 import 'package:gymsystem/core/routing/routes.dart';
 import 'package:gymsystem/core/theme/app_colors.dart';
@@ -13,6 +18,7 @@ import 'package:window_manager/window_manager.dart';
 import 'dart:async';
 import 'dart:io';
 
+final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 // Future<void> main() async {
 //   WidgetsFlutterBinding.ensureInitialized();
 //   await checkIfLoggedInUser();
@@ -57,8 +63,25 @@ Future<void> main() async {
       _log('1 checkIfLoggedInUser');
       await checkIfLoggedInUser();
 
+      // SQLite على الديسكتوب (ويندوز/لينكس/ماك) محتاج ffi.
+      if (_isDesktop) {
+        sqfliteFfiInit();
+        databaseFactory = databaseFactoryFfi;
+      }
+
       _log('2 setupGetIt');
       await setupGetIt();
+
+      // الجلسة انتهت (الـ refresh token اترفض): رجّع المستخدم لشاشة الدخول.
+      DioFactory.onSessionExpired = () {
+        appNavigatorKey.currentState?.pushNamedAndRemoveUntil(
+          Routes.login,
+          (route) => false,
+        );
+      };
+
+      _log('2b offline sync');
+      await getIt<SyncService>().start();
 
       _log('3 timezones');
       tzdata.initializeTimeZones();
@@ -110,8 +133,17 @@ class MyApp extends StatelessWidget {
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-      builder: (context, child) =>
-          Directionality(textDirection: TextDirection.rtl, child: child!),
+      builder: (context, child) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            child!,
+            // شريط حالة الأوفلاين: عدد العمليات المعلقة والفاشلة
+            const Positioned(left: 16, bottom: 16, child: SyncBanner()),
+          ],
+        ),
+      ),
       theme: ThemeData(
         colorScheme: ColorScheme.dark(
           primary: AppColors.primary,
@@ -128,8 +160,9 @@ class MyApp extends StatelessWidget {
         textTheme: GoogleFonts.cairoTextTheme(ThemeData.dark().textTheme),
       ),
       debugShowCheckedModeBanner: false,
-      title: 'Heavy',
+      title: 'hevy admin',
       // home: MemberProfileScreen(),
+      navigatorKey: appNavigatorKey,
       initialRoute: isLoggedInUser ? Routes.sideBarMenu : Routes.login,
       onGenerateRoute: AppRouting.getRouting,
     );

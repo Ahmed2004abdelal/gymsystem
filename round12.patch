@@ -1,0 +1,85 @@
+diff --git a/lib/core/networking/dio_factory.dart b/lib/core/networking/dio_factory.dart
+index 765f843..785bfda 100644
+--- a/lib/core/networking/dio_factory.dart
++++ b/lib/core/networking/dio_factory.dart
+@@ -95,8 +95,14 @@ class _AuthInterceptor extends QueuedInterceptor {
+     }
+ 
+     try {
+-      // Dio نضيف من غير interceptors
+-      final refreshDio = Dio(BaseOptions(baseUrl: _dio.options.baseUrl));
++      // Dio نضيف من غير interceptors (بمهلة قصيرة عشان ما نعلّقش لو النت ضعيف)
++      final refreshDio = Dio(
++        BaseOptions(
++          baseUrl: _dio.options.baseUrl,
++          connectTimeout: const Duration(seconds: 5),
++          receiveTimeout: const Duration(seconds: 15),
++        ),
++      );
+       final api = ApiService(refreshDio);
+ 
+       final res = await api.refreshToken(
+@@ -114,12 +120,11 @@ class _AuthInterceptor extends QueuedInterceptor {
+ 
+       return _retry(err, res.token!, handler);
+     } on DioException catch (e) {
+-      // مفيش نت وقت التجديد: ما نطلعش المستخدم، نخليه يكمل أوفلاين.
+-      if (e.type == DioExceptionType.connectionError ||
+-          e.type == DioExceptionType.connectionTimeout) {
+-        return handler.next(err);
+-      }
+-      await _logout();
++      // نخرّج المستخدم بس لو السيرفر رفض الـ refresh token فعلاً (منتهي/غلط).
++      // أي مشكلة تانية (مفيش نت، timeout، خطأ 5xx مؤقت) ما تخرّجوش.
++      final code = e.response?.statusCode;
++      final rejected = code == 400 || code == 401 || code == 403;
++      if (rejected) await _logout();
+       return handler.next(err);
+     } catch (_) {
+       await _logout();
+@@ -143,6 +148,9 @@ class _AuthInterceptor extends QueuedInterceptor {
+   }
+ 
+   Future<void> _logout() async {
++    // التوكنز متخزنة في الـ secure storage، لازم تتمسح هي كمان
++    // (قبل كده كان بيتمسح الـ SharedPreferences بس والتوكن القديم يفضل).
++    await SharedPrefHelper.clearAllSecuredData();
+     await SharedPrefHelper.clearAllData();
+     DioFactory.onSessionExpired?.call();
+   }
+diff --git a/lib/main.dart b/lib/main.dart
+index 9dcb46a..26e4c1d 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -8,6 +8,8 @@ import 'package:gymsystem/core/offline/sync_service.dart';
+ import 'package:sqflite_common_ffi/sqflite_ffi.dart'
+     show sqfliteFfiInit, databaseFactory, databaseFactoryFfi;
+ import 'package:gymsystem/core/helper/shared_pref_helper.dart';
++import 'package:gymsystem/core/networking/dio_factory.dart';
++import 'package:gymsystem/core/routing/app_navigator.dart';
+ import 'package:gymsystem/core/routing/app_routing.dart';
+ import 'package:gymsystem/core/routing/routes.dart';
+ import 'package:gymsystem/core/theme/app_colors.dart';
+@@ -70,6 +72,14 @@ Future<void> main() async {
+       _log('2 setupGetIt');
+       await setupGetIt();
+ 
++      // الجلسة انتهت (الـ refresh token اترفض): رجّع المستخدم لشاشة الدخول.
++      DioFactory.onSessionExpired = () {
++        appNavigatorKey.currentState?.pushNamedAndRemoveUntil(
++          Routes.login,
++          (route) => false,
++        );
++      };
++
+       _log('2b offline sync');
+       await getIt<SyncService>().start();
+ 
+@@ -152,6 +162,7 @@ class MyApp extends StatelessWidget {
+       debugShowCheckedModeBanner: false,
+       title: 'hevy admin',
+       // home: MemberProfileScreen(),
++      navigatorKey: appNavigatorKey,
+       initialRoute: isLoggedInUser ? Routes.sideBarMenu : Routes.login,
+       onGenerateRoute: AppRouting.getRouting,
+     );

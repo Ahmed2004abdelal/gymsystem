@@ -1,0 +1,102 @@
+--- a/lib/core/offline/sync_service.dart
++++ b/lib/core/offline/sync_service.dart
+@@ -242,24 +242,49 @@
+   /// عضو/اشتراك أوفلاين يلاقي حاجة يختار منها. (نفس الـ keys بتاعة الـ repos.)
+   Future<void> _warmLookups() async {
+     for (final gender in const [1, 2]) {
+-      final packages = await _api.getAvailablePackages(gender);
++      await _guarded('packages_$gender', () async {
++        final packages = await _api.getAvailablePackages(gender);
++        await _store.cacheLookup(
++          'packages_$gender',
++          packages.map((e) => e.toJson()).toList(),
++        );
++      });
++      await _guarded('trainers_$gender', () async {
++        final trainers = await _api.getAvailableTrainers(gender);
++        await _store.cacheLookup(
++          'trainers_$gender',
++          trainers.map((e) => e.toJson()).toList(),
++        );
++      });
++    }
++    await _guarded('activities', () async {
++      final activities = await _api.getAvailableActivities();
+       await _store.cacheLookup(
+-        'packages_$gender',
+-        packages.map((e) => e.toJson()).toList(),
++        'activities',
++        activities.map((e) => e.toJson()).toList(),
+       );
+-      final trainers = await _api.getAvailableTrainers(gender);
+-      await _store.cacheLookup(
+-        'trainers_$gender',
+-        trainers.map((e) => e.toJson()).toList(),
++    });
++    // السيرفر بيرجّع 404 لما مفيش زوار النهاردة، وده طبيعي مش خطأ.
++    await _guarded('dailyVisitors', () async {
++      final daily = await _api.dailyVisitorsToday();
++      await _store.cacheLookup('dailyVisitors', [daily.toJson()]);
++    });
++  }
++
++  /// بينفّذ طلب واحد من الطلبات الجانبية. أي فشل غير انقطاع النت بيتسجّل
++  /// في اللوج بس، وما بيوقفش باقي السحب (خصوصاً سحب المشتركين).
++  /// لو الفشل بسبب النت بنرميه عشان السحب كله يتوقف ويتعاد بعدين.
++  Future<void> _guarded(String name, Future<void> Function() load) async {
++    try {
++      await load();
++    } on DioException catch (e) {
++      if (isOfflineFailure(ErrorHandler.handle(e))) rethrow;
++      debugPrint(
++        'SyncService: skipped "$name" (${e.response?.statusCode ?? e.type})',
+       );
++    } catch (e, st) {
++      debugPrint('SyncService: skipped "$name": $e\n$st');
+     }
+-    final activities = await _api.getAvailableActivities();
+-    await _store.cacheLookup(
+-      'activities',
+-      activities.map((e) => e.toJson()).toList(),
+-    );
+-    final daily = await _api.dailyVisitorsToday();
+-    await _store.cacheLookup('dailyVisitors', [daily.toJson()]);
+   }
+ 
+   // ───────────────────────── Members cache warm-up ─────────────────────────
+@@ -277,7 +302,6 @@
+       return;
+     }
+     try {
+-      await _warmLookups();
+       final protected = await _store.pendingMemberKeys();
+       final gen = await _store.beginMembersPull();
+       const pageSize = 100;
+@@ -320,12 +344,24 @@
+       if (totalPages <= maxPages && (await _store.queue()).isEmpty) {
+         await _store.purgeMembersBefore(gen);
+       }
++      debugPrint(
++        'SyncService: members pull done (${_store.membersCount.value} members cached)',
++      );
++      // الباقات والمدربين والأنشطة (كل طلب مستقل، وفشل واحد منهم ما بيأثرش على الباقي).
++      await _warmLookups();
+       _lastWarm = now;
+       isOffline.value = false;
+     } on DioException catch (e) {
+-      if (isOfflineFailure(ErrorHandler.handle(e))) isOffline.value = true;
+-    } catch (e) {
+-      debugPrint('SyncService._pullReferenceData: $e');
++      if (isOfflineFailure(ErrorHandler.handle(e))) {
++        isOffline.value = true;
++      } else {
++        debugPrint(
++          'SyncService: pull failed ${e.requestOptions.uri} '
++          '(${e.response?.statusCode ?? e.type}): ${e.response?.data}',
++        );
++      }
++    } catch (e, st) {
++      debugPrint('SyncService._pullReferenceData: $e\n$st');
+     }
+   }
+ }
