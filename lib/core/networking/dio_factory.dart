@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 import 'package:gymsystem/core/helper/constants.dart';
 import 'package:gymsystem/core/helper/shared_pref_helper.dart';
 import 'package:gymsystem/core/networking/api_constants.dart';
@@ -15,6 +18,24 @@ class DioFactory {
   /// بيتنادى لما الـ refresh يفشل (وجّه المستخدم للـ login)
   static void Function()? onSessionExpired;
 
+  /// بيسمح بالاتصال بسيرفر الـ API (بس) حتى لو الجهاز مش قادر يوثّق شهادته.
+  /// ده بيحصل على أجهزة ويندوز القديمة اللي شهاداتها الجذرية ناقصة
+  /// (CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate).
+  /// الفحص العادي بيحصل الأول، والـ callback بيتنادى بس لو الفحص فشل،
+  /// وبيوافق لو الدومين هو دومين الـ API بالظبط. أي دومين تاني بيترفض.
+  static void trustApiHost(Dio d) {
+    final apiHost = Uri.tryParse(Env.apiUrl)?.host ?? '';
+    d.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () {
+        final client = HttpClient();
+        client.badCertificateCallback =
+            (X509Certificate cert, String host, int port) =>
+                apiHost.isNotEmpty && host == apiHost;
+        return client;
+      },
+    );
+  }
+
   static Dio getDio() {
     const timeOut = Duration(seconds: 30);
     // مهلة الاتصال قصيرة: لو مفيش نت نعرف في 5 ثواني ونكمل أوفلاين
@@ -26,6 +47,7 @@ class DioFactory {
         ..options.baseUrl = Env.apiUrl
         ..options.connectTimeout = connectTimeOut
         ..options.receiveTimeout = timeOut;
+      trustApiHost(dio!);
       addDioInterceptor();
     }
     return dio!;
@@ -103,6 +125,7 @@ class _AuthInterceptor extends QueuedInterceptor {
           receiveTimeout: const Duration(seconds: 15),
         ),
       );
+      DioFactory.trustApiHost(refreshDio);
       final api = ApiService(refreshDio);
 
       final res = await api.refreshToken(
