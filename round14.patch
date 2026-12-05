@@ -1,0 +1,76 @@
+diff --git a/lib/core/helper/app_log.dart b/lib/core/helper/app_log.dart
+new file mode 100644
+index 0000000..9703fbf
+--- /dev/null
++++ b/lib/core/helper/app_log.dart
+@@ -0,0 +1,29 @@
++import 'dart:io';
++
++/// تسجيل الأخطاء في ملف على الجهاز (نفس ملف بدء التشغيل `bootcamp_log.txt`)
++/// عشان نعرف السبب الحقيقي لأي "Default Error" في النسخة المثبّتة.
++/// على ويندوز: %LOCALAPPDATA%\bootcamp_log.txt
++class AppLog {
++  AppLog._();
++
++  static final Map<String, DateTime> _recent = {};
++
++  static File _file() {
++    final base =
++        Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
++    return File('$base${Platform.pathSeparator}bootcamp_log.txt');
++  }
++
++  /// بيكتب سطر. نفس الرسالة بتتكتب مرة كل دقيقة بس عشان الملف ما يكبرش.
++  static void write(String message) {
++    try {
++      final now = DateTime.now();
++      final last = _recent[message];
++      if (last != null && now.difference(last) < const Duration(minutes: 1)) {
++        return;
++      }
++      _recent[message] = now;
++      _file().writeAsStringSync('$now $message\n', mode: FileMode.append);
++    } catch (_) {}
++  }
++}
+diff --git a/lib/core/networking/api_error_handler.dart b/lib/core/networking/api_error_handler.dart
+index db5db3b..887229e 100644
+--- a/lib/core/networking/api_error_handler.dart
++++ b/lib/core/networking/api_error_handler.dart
+@@ -1,5 +1,7 @@
+ import 'package:dio/dio.dart';
+ 
++import 'package:gymsystem/core/helper/app_log.dart';
++
+ import 'api_constants.dart';
+ import 'api_error_model.dart';
+ 
+@@ -137,6 +139,7 @@ class ErrorHandler implements Exception {
+   late ApiErrorModel apiErrorModel;
+ 
+   ErrorHandler.handle(dynamic error) {
++    _logError(error);
+     if (error is DioException) {
+       // dio error so its an error from response of the API or from dio itself
+       apiErrorModel = _handleError(error);
+@@ -197,3 +200,20 @@ class ApiInternalStatus {
+   static const int success = 0;
+   static const int failure = 1;
+ }
++
++/// بنسجّل السبب الحقيقي للخطأ في ملف اللوج (النوع والرسالة والرابط)،
++/// لأن الرسالة اللي بتظهر للمستخدم ("Default Error") مش بتقول السبب.
++void _logError(dynamic error) {
++  if (error is DioException) {
++    final status = error.response?.statusCode;
++    // 4xx/5xx عادية (رفض من السيرفر) مش محتاجة تسجيل هنا.
++    if (error.type == DioExceptionType.badResponse && status != null) return;
++    AppLog.write(
++      'API ERROR type=${error.type.name} status=$status '
++      'uri=${error.requestOptions.uri} '
++      'message=${error.message} inner=${error.error}',
++    );
++  } else {
++    AppLog.write('ERROR (non-dio) ${error.runtimeType}: $error');
++  }
++}

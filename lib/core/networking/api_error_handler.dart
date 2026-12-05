@@ -1,5 +1,7 @@
 import 'package:dio/dio.dart';
 
+import 'package:gymsystem/core/helper/app_log.dart';
+
 import 'api_constants.dart';
 import 'api_error_model.dart';
 
@@ -137,6 +139,7 @@ class ErrorHandler implements Exception {
   late ApiErrorModel apiErrorModel;
 
   ErrorHandler.handle(dynamic error) {
+    _logError(error);
     if (error is DioException) {
       // dio error so its an error from response of the API or from dio itself
       apiErrorModel = _handleError(error);
@@ -196,4 +199,21 @@ ApiErrorModel _parseResponseError(DioException error) {
 class ApiInternalStatus {
   static const int success = 0;
   static const int failure = 1;
+}
+
+/// بنسجّل السبب الحقيقي للخطأ في ملف اللوج (النوع والرسالة والرابط)،
+/// لأن الرسالة اللي بتظهر للمستخدم ("Default Error") مش بتقول السبب.
+void _logError(dynamic error) {
+  if (error is DioException) {
+    final status = error.response?.statusCode;
+    // 4xx/5xx عادية (رفض من السيرفر) مش محتاجة تسجيل هنا.
+    if (error.type == DioExceptionType.badResponse && status != null) return;
+    AppLog.write(
+      'API ERROR type=${error.type.name} status=$status '
+      'uri=${error.requestOptions.uri} '
+      'message=${error.message} inner=${error.error}',
+    );
+  } else {
+    AppLog.write('ERROR (non-dio) ${error.runtimeType}: $error');
+  }
 }
